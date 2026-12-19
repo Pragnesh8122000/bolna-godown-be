@@ -1,0 +1,30 @@
+{
+  "name": "bolna-godown-be",
+  "version": "0.1.0",
+  "description": "BolStock / Invox - AI warehouse manager REST API integrated with Bolna Voice AI",
+  "private": true,
+  "type": "module",
+  "main": "src/server.js",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "nodemon --watch src --ext js,json --ignore src/stubs/ --ignore logs/ src/server.js",
+    "seed": "node scripts/seed-passwords.js"
+  },
+  "dependencies": {
+    "bcryptjs": "^3.0.3",
+    "cors": "^2.8.6",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "helmet": "^9.0.0",
+    "jsonwebtoken": "^9.0.3",
+    "pdfkit": "^0.21.0",
+    "winston": "^3.19.0",
+    "winston-daily-rotate-file": "^5.0.0"
+  },
+  "devDependencies": {
+    "nodemon": "^3.1.14"
+  }
+}

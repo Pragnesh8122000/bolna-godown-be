@@ -1,0 +1,101 @@
+[
+  {
+    "id": "INV-0001",
+    "invoiceNumber": "INV/2026-27/0001",
+    "status": "FINAL",
+    "customerId": "CUST-0002",
+    "customerName": "Patel Super Mart",
+    "customerGstin": "24AAGFP5678K1Z2",
+    "placeOfSupply": "Gujarat (24)",
+    "items": [
+      {
+        "sku": "SKU-1001",
+        "itemName": "Basmati Rice 25kg",
+        "hsnCode": "1006",
+        "qty": 10,
+        "unitPrice": 1850,
+        "gstRate": 5,
+        "lineSubtotal": 18500,
+        "lineGst": 925,
+        "lineTotal": 19425
+      },
+      {
+        "sku": "SKU-1003",
+        "itemName": "Toor Dal 1kg",
+        "hsnCode": "0713",
+        "qty": 50,
+        "unitPrice": 165,
+        "gstRate": 5,
+        "lineSubtotal": 8250,
+        "lineGst": 412.5,
+        "lineTotal": 8662.5
+      },
+      {
+        "sku": "SKU-1011",
+        "itemName": "Parle-G Biscuits Carton (48 x 100g)",
+        "hsnCode": "1905",
+        "qty": 5,
+        "unitPrice": 480,
+        "gstRate": 18,
+        "lineSubtotal": 2400,
+        "lineGst": 432,
+        "lineTotal": 2832
+      }
+    ],
+    "subtotal": 29150,
+    "cgst": 884.75,
+    "sgst": 884.75,
+    "igst": 0,
+    "gstTotal": 1769.5,
+    "total": 30919.5,
+    "warnings": [],
+    "createdBy": "USR-0003",
+    "createdAt": "2026-12-16T09:15:00.000Z",
+    "finalizedBy": "USR-0001",
+    "finalizedAt": "2026-12-16T11:40:00.000Z"
+  },
+  {
+    "id": "INV-0002",
+    "invoiceNumber": "INV/2026-27/0002",
+    "status": "DRAFT",
+    "customerId": "CUST-0004",
+    "customerName": "Mumbai Fresh Wholesale",
+    "customerGstin": "27AAMCM3456P1Z9",
+    "placeOfSupply": "Maharashtra (27)",
+    "items": [
+      {
+        "sku": "SKU-1005",
+        "itemName": "Groundnut Oil 15L Tin",
+        "hsnCode": "1508",
+        "qty": 8,
+        "unitPrice": 2780,
+        "gstRate": 5,
+        "lineSubtotal": 22240,
+        "lineGst": 1112,
+        "lineTotal": 23352
+      },
+      {
+        "sku": "SKU-1012",
+        "itemName": "Bisleri Water 1L (Case of 12)",
+        "hsnCode": "2201",
+        "qty": 20,
+        "unitPrice": 216,
+        "gstRate": 18,
+        "lineSubtotal": 4320,
+        "lineGst": 777.6,
+        "lineTotal": 5097.6
+      }
+    ],
+    "subtotal": 26560,
+    "cgst": 0,
+    "sgst": 0,
+    "igst": 1889.6,
+    "gstTotal": 1889.6,
+    "total": 28449.6,
+    "warnings": [],
+    "createdBy": "USR-0003",
+    "createdAt": "2026-12-18T14:05:00.000Z",
+    "finalizedBy": null,
+    "finalizedAt": null
+  }
+]

@@ -1,0 +1,22 @@
+[
+  {
+    "id": "PO-0001",
+    "poNumber": "PO/2026-27/0001",
+    "supplierName": "Kutch Sugar Mills",
+    "supplierPhone": "+910000000103",
+    "items": [
+      {
+        "sku": "SKU-1004",
+        "itemName": "Sugar 50kg",
+        "qty": 40,
+        "unitPrice": 2150,
+        "lineTotal": 86000
+      }
+    ],
+    "total": 86000,
+    "status": "OPEN",
+    "notes": "Urgent restock before Uttarayan demand",
+    "createdBy": "USR-0001",
+    "createdAt": "2026-12-17T09:00:00.000Z"
+  }
+]

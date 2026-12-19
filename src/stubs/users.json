@@ -1,0 +1,55 @@
+[
+  {
+    "id": "USR-0001",
+    "name": "Rajesh Patel",
+    "email": "owner@bolstock.in",
+    "passwordHash": "",
+    "role": "owner",
+    "permissions": [
+      "inventory:read",
+      "inventory:write",
+      "stock:inward",
+      "stock:damage",
+      "stock:transfer",
+      "invoice:draft",
+      "invoice:finalize",
+      "po:create",
+      "call:outbound",
+      "metrics:read"
+    ],
+    "warehouseName": "Shree Ganesh Godown",
+    "contact_number": "+910000000001",
+    "active": true
+  },
+  {
+    "id": "USR-0002",
+    "name": "Suresh Yadav",
+    "email": "staff@bolstock.in",
+    "passwordHash": "",
+    "role": "floor_staff",
+    "permissions": [
+      "inventory:read",
+      "stock:inward",
+      "stock:damage",
+      "stock:transfer"
+    ],
+    "warehouseName": "Shree Ganesh Godown",
+    "contact_number": "+910000000002",
+    "active": true
+  },
+  {
+    "id": "USR-0003",
+    "name": "Priya Shah",
+    "email": "accounts@bolstock.in",
+    "passwordHash": "",
+    "role": "accountant",
+    "permissions": [
+      "inventory:read",
+      "invoice:draft",
+      "metrics:read"
+    ],
+    "warehouseName": "Shree Ganesh Godown",
+    "contact_number": "+910000000003",
+    "active": true
+  }
+]

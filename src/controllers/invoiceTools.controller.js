@@ -1,0 +1,240 @@
+import { performance } from 'node:perf_hooks';
+import * as invoiceService from '../services/invoice.service.js';
+import { logToolCall } from '../services/metrics.service.js';
+import { toolReply } from '../utils/voiceResponse.js';
+import { AppError } from '../utils/AppError.js';
+import { ROLES } from '../config/constants.js';
+import { logger } from '../utils/logger.js';
+
+/** A failure with a ready-to-speak message (never leaves this controller). */
+class SpokenError extends Error {
+  constructor(message, data = null) {
+    super(message);
+    this.data = data;
+  }
+}
+
+const GENERIC_APOLOGY = 'Sorry, something went wrong on our side. Please try again in a moment.';
+
+/** 1942.5 -> "1942 rupees and 50 paise". */
+export function spokenAmount(amount) {
+  const totalPaise = Math.round(Math.abs(Number(amount) || 0) * 100);
+  const rupees = Math.floor(totalPaise / 100);
+  const paise = totalPaise % 100;
+  return paise ? `${rupees} rupees and ${paise} paise` : `${rupees} rupees`;
+}
+
+/** "INV/2026-27/0003" -> "INV 2026-27 0003" (no slashes for TTS). */
+const spokenRef = (ref) => String(ref ?? '').replace(/\//g, ' ');
+
+/** Strip characters that TTS would read out awkwardly. */
+const speakable = (text) =>
+  String(text ?? '')
+    .replace(/[*_`#[\]{}<>|~]/g, '')
+    .replace(/₹\s?([\d,]+(?:\.\d+)?)/g, (_m, n) => spokenAmount(Number(n.replace(/,/g, ''))))
+    .replace(/\//g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+/** Converts a service AppError into a short spoken message. */
+function messageForAppError(err, { actionWord }) {
+  const short = err.details?.short;
+  if (Array.isArray(short) && short.length > 0) {
+    const parts = short
+      .slice(0, 3)
+      .map((s) => `${s.itemName ?? s.sku} has only ${s.available} available but ${s.requested} are needed`);
+    return `Sorry, there is not enough stock to ${actionWord}. ${parts.join(', ')}.`;
+  }
+  const msg = speakable(err.message);
+  const missing = /^(.+?) not found\.?$/i.exec(msg);
+  if (err.statusCode === 404 && missing) {
+    return `Sorry, I could not find ${missing[1].charAt(0).toLowerCase()}${missing[1].slice(1)}.`;
+  }
+  if (err.statusCode === 404 || err.statusCode === 409) {
+    if (/[.?!]$/.test(msg)) return msg;
+    const lead = /^I\b/.test(msg) ? msg : `${msg.charAt(0).toLowerCase()}${msg.slice(1)}`;
+    return `Sorry, ${lead}.`;
+  }
+  return `Sorry, I could not ${actionWord}. ${msg}${/[.?!]$/.test(msg) ? '' : '.'}`;
+}
+
+/**
+ * Wraps a tool: measures latency, enforces owner-only access, converts errors to polite speech,
+ * always replies 200 via toolReply and always logs the call with logToolCall.
+ */
+function ownerTool(action, { actionWord, deniedMessage, unknownCallerMessage }, handler) {
+  return async (req, res) => {
+    const start = performance.now();
+    const caller = req.caller ?? { authorized: false, phone: null, user: null, role: null };
+    let reply;
+    const meta = { role: caller.role ?? null };
+    try {
+      if (!caller.authorized) {
+        meta.reason = 'unknown_caller';
+        throw new SpokenError(unknownCallerMessage, { authorized: false });
+      }
+      if (caller.role !== ROLES.OWNER) {
+        meta.reason = 'not_owner';
+        throw new SpokenError(deniedMessage, { authorized: false });
+      }
+      const { message, data } = await handler(req.body ?? {}, caller, meta);
+      reply = { success: true, message, data: { authorized: true, ...data } };
+    } catch (err) {
+      if (err instanceof SpokenError) {
+        reply = { success: false, message: err.message, data: err.data ?? { authorized: true } };
+      } else if (err instanceof AppError) {
+        meta.statusCode = err.statusCode;
+        meta.error = err.message;
+        reply = {
+          success: false,
+          message: messageForAppError(err, { actionWord }),
+          data: { authorized: true, error: err.message, details: err.details ?? null },
+        };
+      } else {
+        logger.error(`Tool ${action} failed: ${err?.message}`, { stack: err?.stack });
+        meta.error = 'internal';
+        reply = { success: false, message: GENERIC_APOLOGY, data: { authorized: caller.authorized && caller.role === ROLES.OWNER } };
+      }
+    }
+    logToolCall({
+      action,
+      callerPhone: caller.phone ?? null,
+      userId: caller.user?.id ?? null,
+      latencyMs: performance.now() - start,
+      success: reply.success,
+      meta,
+    });
+    return toolReply(res, reply);
+  };
+}
+
+const pick = (obj, ...keys) => {
+  for (const key of keys) {
+    const v = obj?.[key];
+    if (v !== undefined && v !== null && !(typeof v === 'string' && v.trim() === '')) return v;
+  }
+  return undefined;
+};
+
+/** items may be an array or a JSON string of one (Bolna sometimes sends strings). */
+function parseItems(raw) {
+  let items = raw;
+  if (typeof items === 'string') {
+    try {
+      items = JSON.parse(items);
+    } catch {
+      throw new SpokenError('Sorry, I could not understand the items. Please tell me each item and its quantity again.');
+    }
+  }
+  if (items && !Array.isArray(items) && typeof items === 'object') items = [items];
+  if (!Array.isArray(items) || items.length === 0) {
+    throw new SpokenError('Please tell me which items and how many of each to put on the invoice.');
+  }
+  return items;
+}
+
+function parseQty(raw, label) {
+  const n = typeof raw === 'string' ? Number(raw.trim()) : Number(raw);
+  if (raw === undefined || raw === null || raw === '' || !Number.isInteger(n) || n <= 0) {
+    throw new SpokenError(`Please tell me a whole number quantity for ${label}.`);
+  }
+  return n;
+}
+
+/** POST /api/tools/draft-invoice */
+export const draftInvoice = ownerTool(
+  'draft_invoice',
+  {
+    actionWord: 'create the draft invoice',
+    deniedMessage: 'Sorry, only the warehouse owner can create invoices. Please ask the owner to do this.',
+    unknownCallerMessage:
+      'Sorry, I could not recognise your number, and only the warehouse owner can create invoices. Please ask the owner to do this.',
+  },
+  async (body, caller, meta) => {
+    const customerId = pick(body, 'customer_id', 'customerId');
+    const customerName = pick(body, 'customer', 'customer_name', 'customerName');
+    if (!customerId && !customerName) throw new SpokenError('Which customer is this invoice for?');
+    if (customerName !== undefined && typeof customerName !== 'string') {
+      throw new SpokenError('Please tell me the customer name again.');
+    }
+    const customer = await invoiceService.resolveCustomer({ id: customerId, name: customerName });
+
+    const rawItems = parseItems(pick(body, 'items'));
+    const lines = [];
+    for (const raw of rawItems) {
+      const query = typeof raw === 'string' ? raw : pick(raw, 'sku', 'item', 'item_name', 'itemName', 'name');
+      if (!query || typeof query !== 'string') throw new SpokenError('Please tell me the name of each item.');
+      const item = await invoiceService.resolveItem(query);
+      lines.push({ sku: item.sku, qty: parseQty(typeof raw === 'object' ? pick(raw, 'qty', 'quantity') : undefined, item.itemName) });
+    }
+
+    const { invoice, warnings } = await invoiceService.createDraft(
+      { customerId: customer.id, items: lines },
+      { userId: caller.user.id },
+    );
+    meta.invoiceId = invoice.id;
+    meta.invoiceNumber = invoice.invoiceNumber;
+
+    const count = invoice.items.length;
+    let message = `Draft invoice ${spokenRef(invoice.invoiceNumber)} is ready for ${customer.name} with ${count} ${count === 1 ? 'item' : 'items'}, total ${spokenAmount(invoice.total)} including GST.`;
+    if (warnings.length > 0) {
+      message += ` Please note, this customer has an overdue balance of ${spokenAmount(customer.overdueBalance)}.`;
+    }
+    message += ' Shall I finalize it?';
+    return {
+      message,
+      data: {
+        invoiceId: invoice.id,
+        invoiceNumber: invoice.invoiceNumber,
+        status: invoice.status,
+        customerId: customer.id,
+        customerName: customer.name,
+        items: invoice.items.map((i) => ({ sku: i.sku, itemName: i.itemName, qty: i.qty, lineTotal: i.lineTotal })),
+        subtotal: invoice.subtotal,
+        gstTotal: invoice.gstTotal,
+        total: invoice.total,
+        warnings,
+      },
+    };
+  },
+);
+
+/** POST /api/tools/finalize-invoice */
+export const finalizeInvoice = ownerTool(
+  'finalize_invoice',
+  {
+    actionWord: 'finalize the invoice',
+    deniedMessage: 'Sorry, only the warehouse owner can finalize invoices. Please ask the owner to do this.',
+    unknownCallerMessage:
+      'Sorry, I could not recognise your number, and only the warehouse owner can finalize invoices. Please ask the owner to do this.',
+  },
+  async (body, caller, meta) => {
+    const ref = pick(body, 'invoice_id', 'invoiceId', 'invoice_number', 'invoiceNumber');
+    if (ref === undefined) throw new SpokenError('Which invoice should I finalize? Please tell me the invoice number.');
+    meta.ref = String(ref);
+    const { invoice, lowStockAfter } = await invoiceService.finalizeInvoice(String(ref), {
+      userId: caller.user.id,
+      source: 'voice',
+    });
+    meta.invoiceId = invoice.id;
+    meta.invoiceNumber = invoice.invoiceNumber;
+
+    let message = `Invoice ${spokenRef(invoice.invoiceNumber)} for ${invoice.customerName} is finalized, total ${spokenAmount(invoice.total)}, and stock has been updated.`;
+    if (lowStockAfter.length > 0) {
+      const names = lowStockAfter.slice(0, 3).map((i) => i.itemName);
+      const more = lowStockAfter.length > 3 ? ` and ${lowStockAfter.length - 3} more` : '';
+      message += ` Heads up, ${names.join(', ')}${more} ${lowStockAfter.length === 1 ? 'is' : 'are'} now low on stock.`;
+    }
+    return {
+      message,
+      data: {
+        invoiceId: invoice.id,
+        invoiceNumber: invoice.invoiceNumber,
+        status: invoice.status,
+        total: invoice.total,
+        finalizedAt: invoice.finalizedAt,
+        lowStockAfter,
+      },
+    };
+  },
+);

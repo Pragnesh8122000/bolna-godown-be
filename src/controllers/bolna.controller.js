@@ -1,25 +1,6 @@
-import { timingSafeEqual, createHash } from 'node:crypto';
 import * as bolnaService from '../services/bolna.service.js';
 import { badRequest } from '../utils/AppError.js';
 import { requireFields } from '../utils/validate.js';
-import { env } from '../config/env.js';
-
-const sha = (v) => createHash('sha256').update(String(v)).digest();
-
-/**
- * Fallback for Bolna's inbound lookup, which may not support custom headers: when no
- * `x-bolna-secret` header is sent, accept `?secret=` (constant-time compare) and hand it to the
- * normal verifyBolnaSecretOnly check by setting the header. Wrong secrets are still rejected there.
- */
-export function acceptSecretFromQuery(req, _res, next) {
-  const q = req.query?.secret;
-  if (!req.get('x-bolna-secret') && typeof q === 'string' && q.length > 0) {
-    const ok = timingSafeEqual(sha(q), sha(env.BOLNA_WEBHOOK_SECRET)) && q.length === env.BOLNA_WEBHOOK_SECRET.length;
-    // Only promote a correct secret; a wrong one leaves the header absent -> 401.
-    if (ok) req.headers['x-bolna-secret'] = q;
-  }
-  next();
-}
 
 /** GET /api/bolna/caller-lookup?contact_number= -> flat string map (not wrapped). Always 200. */
 export async function callerLookup(req, res) {
@@ -28,10 +9,19 @@ export async function callerLookup(req, res) {
   res.json(await bolnaService.lookupCaller(number));
 }
 
-/** POST /api/bolna/web-call-session -> { success, data: <bolna payload> } */
+/**
+ * POST /api/bolna/web-call-session -> THIN PROXY of Bolna's POST /web-call/session.
+ * Bolna's body and HTTP status are returned unchanged (NOT wrapped in { success, data }), because
+ * the @bolna/web-call browser SDK reads them directly: the session JSON on 2xx, and e.g. a 429
+ * (-> "at_capacity") or 400 as-is. Our own failures (401 no JWT, 503 not configured, 502/504
+ * network or timeout) keep the usual `{ success:false, error }` shape. The request body is ignored:
+ * the agent's user_data comes only from the logged-in user's server-side profile.
+ */
 export async function webCallSession(req, res) {
-  const data = await bolnaService.startWebCallSession(req.user.id);
-  res.json({ success: true, data });
+  const { status, body } = await bolnaService.startWebCallSession(req.user.id);
+  res.status(status);
+  if (body === null || body === undefined) return res.end();
+  return typeof body === 'string' ? res.type('text/plain').send(body) : res.json(body);
 }
 
 /** POST /api/bolna/outbound-alert -> 202 { success, data: { call, alert } } */
@@ -66,10 +56,13 @@ export async function outboundAlert(req, res) {
   res.status(202).json({ success: true, data });
 }
 
-/** POST /api/bolna/post-call-webhook -> 200 { success, data: { executionId, logged | duplicate } } */
+/**
+ * POST /api/bolna/post-call-webhook (Bolna execution webhook, sent on EVERY status change of a call)
+ * -> 200 { success, data: { executionId, status, action: 'post_call'|'pre_call', created } }
+ */
 export async function postCallWebhook(req, res) {
   const parsed = bolnaService.parsePostCallPayload(req.body);
-  if (!parsed.executionId) throw badRequest('execution_id is required');
+  if (!parsed.executionId) throw badRequest('Execution id is required (id)');
   const data = await bolnaService.recordPostCall(parsed);
   res.json({ success: true, data });
 }

@@ -3,6 +3,7 @@ import { env } from '../config/env.js';
 import { unauthorized } from '../utils/AppError.js';
 import { findByPhone, toPublicUser } from '../models/user.model.js';
 import { normalizePhone } from '../utils/phone.js';
+import { cleanToolBody } from '../utils/toolInput.js';
 
 /** Constant-time compare that is safe for different lengths (compares SHA-256 digests). */
 function safeEqual(a, b) {
@@ -11,9 +12,27 @@ function safeEqual(a, b) {
   return timingSafeEqual(da, db) && String(a).length === String(b).length;
 }
 
+/** Token of an `Authorization: Bearer <token>` header (scheme case-insensitive, trimmed), or ''. */
+function bearerToken(req) {
+  const header = req.get('authorization');
+  if (typeof header !== 'string') return '';
+  const match = /^\s*Bearer\s+(\S.*?)\s*$/i.exec(header);
+  return match ? match[1] : '';
+}
+
+/**
+ * The shared secret may arrive as `x-bolna-secret: <secret>` (custom functions / webhooks) or as
+ * `Authorization: Bearer <secret>` (the only option Bolna's inbound caller lookup offers).
+ * Both are compared in constant time against BOLNA_WEBHOOK_SECRET. Never read from the query string.
+ */
 function hasValidSecret(req) {
-  const provided = req.get('x-bolna-secret');
-  return typeof provided === 'string' && provided.length > 0 && safeEqual(provided, env.BOLNA_WEBHOOK_SECRET);
+  const candidates = [req.get('x-bolna-secret'), bearerToken(req)];
+  let ok = false;
+  for (const candidate of candidates) {
+    // No short-circuit: evaluate every candidate so timing does not reveal which header matched.
+    if (typeof candidate === 'string' && candidate.length > 0 && safeEqual(candidate, env.BOLNA_WEBHOOK_SECRET)) ok = true;
+  }
+  return ok;
 }
 
 function readCallerPhone(req) {
@@ -22,14 +41,14 @@ function readCallerPhone(req) {
   return raw === undefined || raw === null ? '' : String(raw);
 }
 
-/** Only checks the `x-bolna-secret` header (e.g. webhooks without a caller). 401 if wrong. */
+/** Only checks the shared secret (x-bolna-secret or Bearer; e.g. webhooks, caller lookup). 401 if wrong. */
 export function verifyBolnaSecretOnly(req, _res, next) {
   if (!hasValidSecret(req)) return next(unauthorized('Invalid Bolna secret'));
   return next();
 }
 
 /**
- * Checks `x-bolna-secret`, then resolves the caller from `contact_number` / `callerPhone`
+ * Checks the shared secret (`x-bolna-secret` or `Authorization: Bearer`), then resolves the caller from `contact_number` / `callerPhone`
  * (req.body first, then req.query) against users.json. Sets:
  *   req.caller = { authorized, phone, user (no passwordHash) | null, role, permissions }
  * Unknown / missing / inactive phone is NOT a 401: authorized=false, role=null, permissions=[]
@@ -51,4 +70,14 @@ export async function verifyBolnaAuth(req, _res, next) {
     permissions: active ? [...(user.permissions ?? [])] : [],
   };
   return next();
+}
+
+/**
+ * Replaces req.body with a cleaned copy (see utils/toolInput.js): "None" / "null" / "" / unfilled
+ * "%(name)s" placeholders become missing. Mount BEFORE verifyBolnaAuth on every /api/tools route
+ * so caller resolution also sees clean values.
+ */
+export function cleanToolInput(req, _res, next) {
+  req.body = cleanToolBody(req.body);
+  next();
 }

@@ -7,7 +7,7 @@ import { PERMISSIONS } from '../config/constants.js';
 
 const router = Router();
 
-router.get('/caller-lookup', bolnaController.acceptSecretFromQuery, verifyBolnaSecretOnly, bolnaController.callerLookup);
+router.get('/caller-lookup', verifyBolnaSecretOnly, bolnaController.callerLookup);
 router.post('/web-call-session', authenticate, bolnaController.webCallSession);
 router.post('/outbound-alert', authenticate, requirePermission(PERMISSIONS.CALL_OUTBOUND), bolnaController.outboundAlert);
 router.post('/post-call-webhook', verifyBolnaSecretOnly, bolnaController.postCallWebhook);

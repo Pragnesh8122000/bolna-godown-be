@@ -5,6 +5,8 @@ import { toolReply } from '../utils/voiceResponse.js';
 import { AppError } from '../utils/AppError.js';
 import { ROLES } from '../config/constants.js';
 import { logger } from '../utils/logger.js';
+import { cleanToolBody } from '../utils/toolInput.js';
+import { ItemParseError, parseItemLine, parseSpokenItems } from '../utils/spokenItems.js';
 
 /** A failure with a ready-to-speak message (never leaves this controller). */
 class SpokenError extends Error {
@@ -77,7 +79,8 @@ function ownerTool(action, { actionWord, deniedMessage, unknownCallerMessage }, 
         meta.reason = 'not_owner';
         throw new SpokenError(deniedMessage, { authorized: false });
       }
-      const { message, data } = await handler(req.body ?? {}, caller, meta);
+      // Placeholder values ("None", "", unfilled "%(x)s") count as missing (idempotent after cleanToolInput).
+      const { message, data } = await handler(cleanToolBody(req.body), caller, meta);
       reply = { success: true, message, data: { authorized: true, ...data } };
     } catch (err) {
       if (err instanceof SpokenError) {
@@ -116,21 +119,62 @@ const pick = (obj, ...keys) => {
   return undefined;
 };
 
-/** items may be an array or a JSON string of one (Bolna sometimes sends strings). */
-function parseItems(raw) {
-  let items = raw;
+const NEED_ITEMS = 'Please tell me which items and how many of each to put on the invoice.';
+
+const unclearLine = (line) =>
+  new SpokenError(`Sorry, I could not understand ${line}. Please tell me each item with its quantity, for example Toor Dal times 2.`);
+
+/** Plain text -> [{ item, qty }]; an unparseable line becomes a spoken error naming that line. */
+function parsePlainItems(text) {
+  try {
+    return parseSpokenItems(text);
+  } catch (err) {
+    if (err instanceof ItemParseError) throw unclearLine(err.line);
+    throw err;
+  }
+}
+
+/**
+ * `items` may be:
+ *   - an array of { sku | item | item_name | name, qty | quantity } objects (or of plain-text lines);
+ *   - a JSON string of one (Bolna sometimes sends strings);
+ *   - plain text such as "Basmati Rice 25kg x 5, Tur Dal x 2" (see utils/spokenItems.js).
+ * When `items` is absent, a single `item` + `qty` / `quantity` pair is accepted.
+ */
+function parseItems(body) {
+  let items = pick(body, 'items');
+
+  if (items === undefined) {
+    const single = pick(body, 'item', 'item_name', 'itemName');
+    if (single === undefined) throw new SpokenError(NEED_ITEMS);
+    return [{ item: single, qty: pick(body, 'qty', 'quantity') }];
+  }
+
   if (typeof items === 'string') {
-    try {
-      items = JSON.parse(items);
-    } catch {
-      throw new SpokenError('Sorry, I could not understand the items. Please tell me each item and its quantity again.');
+    const trimmed = items.trim();
+    if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+      try {
+        items = JSON.parse(trimmed);
+      } catch {
+        throw new SpokenError('Sorry, I could not understand the items. Please tell me each item and its quantity again.');
+      }
+    } else {
+      items = parsePlainItems(trimmed);
     }
   }
   if (items && !Array.isArray(items) && typeof items === 'object') items = [items];
-  if (!Array.isArray(items) || items.length === 0) {
-    throw new SpokenError('Please tell me which items and how many of each to put on the invoice.');
-  }
-  return items;
+  if (!Array.isArray(items) || items.length === 0) throw new SpokenError(NEED_ITEMS);
+
+  // Array elements that are plain text ("Tur Dal x 2") are parsed line by line.
+  return items.flatMap((raw) => {
+    if (typeof raw !== 'string') return [raw];
+    try {
+      return [parseItemLine(raw)];
+    } catch (err) {
+      if (err instanceof ItemParseError) throw unclearLine(err.line);
+      throw err;
+    }
+  });
 }
 
 function parseQty(raw, label) {
@@ -159,13 +203,13 @@ export const draftInvoice = ownerTool(
     }
     const customer = await invoiceService.resolveCustomer({ id: customerId, name: customerName });
 
-    const rawItems = parseItems(pick(body, 'items'));
+    const rawItems = parseItems(body);
     const lines = [];
     for (const raw of rawItems) {
-      const query = typeof raw === 'string' ? raw : pick(raw, 'sku', 'item', 'item_name', 'itemName', 'name');
+      const query = raw && typeof raw === 'object' ? pick(raw, 'sku', 'item', 'item_name', 'itemName', 'name') : undefined;
       if (!query || typeof query !== 'string') throw new SpokenError('Please tell me the name of each item.');
       const item = await invoiceService.resolveItem(query);
-      lines.push({ sku: item.sku, qty: parseQty(typeof raw === 'object' ? pick(raw, 'qty', 'quantity') : undefined, item.itemName) });
+      lines.push({ sku: item.sku, qty: parseQty(pick(raw, 'qty', 'quantity'), item.itemName) });
     }
 
     const { invoice, warnings } = await invoiceService.createDraft(

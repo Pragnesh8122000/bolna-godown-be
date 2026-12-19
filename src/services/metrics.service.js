@@ -26,6 +26,22 @@ const ENTRY_DEFAULTS = {
   meta: null,
 };
 
+/** Fills id, timestamp and defaults; rounds latency; coerces success to boolean. */
+function buildRecord(entry = {}) {
+  const record = {
+    id: `MET-${randomUUID()}`,
+    timestamp: new Date().toISOString(),
+    ...ENTRY_DEFAULTS,
+    ...entry,
+  };
+  if (typeof record.latencyMs === 'number') record.latencyMs = Math.round(record.latencyMs * 100) / 100;
+  record.success = Boolean(record.success);
+  return record;
+}
+
+/** Keeps the newest METRICS_MAX_ENTRIES entries. */
+const capEntries = (items) => (items.length > METRICS_MAX_ENTRIES ? items.slice(-METRICS_MAX_ENTRIES) : items);
+
 /**
  * Append a metrics entry (fills id + timestamp), trimmed to the newest METRICS_MAX_ENTRIES, and
  * emit it as a structured log line. NEVER throws/rejects: failures are logged and swallowed,
@@ -34,21 +50,11 @@ const ENTRY_DEFAULTS = {
  */
 export async function logMetric(entry = {}) {
   try {
-    const record = {
-      id: `MET-${randomUUID()}`,
-      timestamp: new Date().toISOString(),
-      ...ENTRY_DEFAULTS,
-      ...entry,
-    };
-    if (typeof record.latencyMs === 'number') record.latencyMs = Math.round(record.latencyMs * 100) / 100;
-    record.success = Boolean(record.success);
+    const record = buildRecord(entry);
 
     logger.info('metric', { metric: record });
 
-    await MetricsLogModel.mutate((items) => {
-      items.push(record);
-      return items.length > METRICS_MAX_ENTRIES ? items.slice(-METRICS_MAX_ENTRIES) : items;
-    });
+    await MetricsLogModel.mutate((items) => capEntries([...items, record]));
     return record;
   } catch (err) {
     try {
@@ -58,6 +64,32 @@ export async function logMetric(entry = {}) {
     }
     return null;
   }
+}
+
+/**
+ * Insert-or-update ONE metrics entry atomically (inside the repository lock, so concurrent callers
+ * for the same logical entry can never create two). `match(item)` finds the existing entry;
+ * `build(existing | null)` returns the entry fields to store (same shape as logMetric's argument).
+ * An existing entry keeps its `id` and `timestamp` and stays at its position in the file; a new one
+ * is appended and the file is trimmed to METRICS_MAX_ENTRIES like logMetric does. Emits one
+ * structured log line per call. Unlike logMetric this THROWS when the write fails (callers such as
+ * the webhook must not acknowledge data that was not stored).
+ * Resolves to `{ record, created }`.
+ */
+export async function upsertMetric(match, build) {
+  const outcome = await MetricsLogModel.mutate((items) => {
+    const index = items.findIndex(match);
+    if (index === -1) {
+      const record = buildRecord(build(null));
+      return { items: capEntries([...items, record]), result: { record, created: true } };
+    }
+    const existing = items[index];
+    const record = buildRecord({ ...build(structuredClone(existing)), id: existing.id, timestamp: existing.timestamp });
+    items[index] = record;
+    return { items, result: { record, created: false } };
+  });
+  logger.info('metric', { metric: outcome.record, created: outcome.created });
+  return outcome;
 }
 
 /** Convenience wrapper for Bolna tool calls (kind "tool"). Never throws. */

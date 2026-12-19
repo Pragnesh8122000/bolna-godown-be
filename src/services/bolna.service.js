@@ -5,10 +5,9 @@ import { logger } from '../utils/logger.js';
 import { findByPhone } from '../models/user.model.js';
 import { InventoryModel, findBySku } from '../models/inventory.model.js';
 import { PurchaseOrderModel } from '../models/purchaseOrder.model.js';
-import { MetricsLogModel } from '../models/metricsLog.model.js';
 import { getProfile } from './auth.service.js';
-import { logMetric } from './metrics.service.js';
-import { normalizePhone } from '../utils/phone.js';
+import { logMetric, upsertMetric } from './metrics.service.js';
+import { normalizePhone, toE164 } from '../utils/phone.js';
 
 const REQUEST_TIMEOUT_MS = 10_000;
 const MAX_TRANSCRIPT_CHARS = 4000;
@@ -24,9 +23,14 @@ const baseUrl = () => String(process.env.BOLNA_BASE_URL || BOLNA_BASE_URL).repla
 /**
  * POST `body` as JSON to Bolna. Resolves to the parsed response (raw text when not JSON).
  * 503 when not configured (no request is made), 504 on timeout, 502 on network error / non-2xx.
+ *
+ * With `{ passThrough: true }` the upstream answer is handed back untouched as `{ status, body }`
+ * for ANY HTTP status Bolna returns (2xx and 4xx alike; used by the thin web-call proxy). Our own
+ * failures (503 not configured, 504 timeout, 502 unreachable) still throw AppErrors, and so does an
+ * upstream 5xx, 401 or 403 (502), because those are gateway or key problems rather than answers to relay.
  * The API key is only ever put in the Authorization header; it is never logged or returned.
  */
-async function bolnaRequest(path, body) {
+async function bolnaRequest(path, body, { passThrough = false } = {}) {
   if (!env.BOLNA_API_KEY || !env.BOLNA_AGENT_ID) throw new AppError(503, 'Bolna is not configured');
 
   let response;
@@ -68,15 +72,22 @@ async function bolnaRequest(path, body) {
   }
 
   if (!response.ok) {
-    logger.warn('Bolna API error', { path, status: response.status });
-    throw new AppError(502, 'Bolna API error', { status: response.status, body: parsed });
+    logger.warn('Bolna API error', { path, status: response.status, body: parsed });
+    // 401/403 from Bolna mean OUR API key is wrong; relaying them would look like an expired user
+    // login to the browser, so they become a 502 like 5xx.
+    if (!passThrough || response.status >= 500 || response.status === 401 || response.status === 403) {
+      throw new AppError(502, 'Bolna API error', { status: response.status, body: parsed });
+    }
   }
-  return parsed;
+  return passThrough ? { status: response.status, body: parsed } : parsed;
 }
 
-/** POST /web-call/session. `userData` is passed to the agent as prompt variables. */
+/**
+ * POST /web-call/session. `userData` is passed to the agent as prompt variables.
+ * Resolves to Bolna's `{ status, body }` as-is (the browser SDK needs e.g. a 429 to reach it).
+ */
 export function createWebCallSession(userData) {
-  return bolnaRequest('/web-call/session', { agent_id: env.BOLNA_AGENT_ID, user_data: userData });
+  return bolnaRequest('/web-call/session', { agent_id: env.BOLNA_AGENT_ID, user_data: userData }, { passThrough: true });
 }
 
 /** POST /call. */
@@ -98,31 +109,43 @@ const UNKNOWN_CALLER = Object.freeze({
   permissions: '',
 });
 
-/** Flat string map for Bolna's inbound caller identification. Never throws for unknown callers. */
+/**
+ * Flat string map for Bolna's inbound caller identification (each key becomes a prompt variable).
+ * Never throws for unknown callers. `contact_number` is E.164 ("+" + digits): as stored on the
+ * user for a known caller, the incoming number otherwise ("" when none). A "+" that arrived raw in
+ * the query string and was decoded to a space is fine: only digits matter.
+ */
 export async function lookupCaller(contactNumber) {
   const user = normalizePhone(contactNumber) ? await findByPhone(contactNumber) : null;
-  if (!user || !user.active) return { ...UNKNOWN_CALLER };
+  if (!user || !user.active) return { ...UNKNOWN_CALLER, contact_number: toE164(contactNumber) };
   return {
     authorized: 'true',
     caller_name: String(user.name ?? ''),
     caller_role: String(user.role ?? ''),
     warehouse_name: String(user.warehouseName ?? ''),
     permissions: (user.permissions ?? []).join(','),
+    contact_number: toE164(user.contact_number, { assumeIndia: true }),
   };
 }
 
 // ---------------------------------------------------------------- web call session
 
-/** Starts a browser voice session for the logged-in user (profile read fresh from users.json). */
+/**
+ * Starts a browser voice session for the logged-in user (profile read fresh from users.json).
+ * Identity comes only from the server-side profile, never from the client request.
+ * Resolves to Bolna's `{ status, body }` unchanged.
+ */
 export async function startWebCallSession(userId) {
   const profile = await getProfile(userId);
+  // Same variable names as lookupCaller(), so one agent prompt serves phone and web calls.
   return createWebCallSession({
-    id: profile.id,
-    name: profile.name,
-    role: profile.role,
+    authorized: 'true',
+    user_id: String(profile.id ?? ''),
+    caller_name: String(profile.name ?? ''),
+    caller_role: String(profile.role ?? ''),
+    warehouse_name: String(profile.warehouseName ?? ''),
     permissions: (profile.permissions ?? []).join(','),
-    warehouseName: profile.warehouseName,
-    contact_number: profile.contact_number,
+    contact_number: toE164(profile.contact_number, { assumeIndia: true }),
   });
 }
 
@@ -212,6 +235,7 @@ export async function sendOutboundAlert({ user, recipientPhone, alertType, messa
     alert_type: alertType,
     message: message ?? null,
     ...alertContext,
+    contact_number: recipientPhoneNumber,
     triggered_by: profile.name || profile.id,
     warehouse_name: profile.warehouseName || WAREHOUSE.name,
   };
@@ -243,8 +267,48 @@ export async function sendOutboundAlert({ user, recipientPhone, alertType, messa
   return { call, alert: { recipient_phone_number: recipientPhoneNumber, ...alert } };
 }
 
-// ---------------------------------------------------------------- post-call webhook
 
+// ---------------------------------------------------------------- execution webhook
+//
+// Bolna POSTs the execution object to our webhook on EVERY status change of a call (same `id`
+// each time): queued -> initiated -> ringing -> in-progress -> call-disconnected -> completed ...
+// Only `completed` carries transcript / summary / extracted_data / cost. The same URL may also get
+// "pre-call" webhooks: status `in-progress` plus extra custom fields. We keep ONE audit entry per
+// execution (kind "webhook", action "post_call"), updated in place on each delivery, and a
+// separate "pre_call" entry for custom-field deliveries.
+
+/** Statuses after which Bolna sends nothing more for the call. */
+const TERMINAL_STATUSES = new Set(['completed', 'no-answer', 'busy', 'failed', 'canceled', 'stopped', 'error', 'balance-low']);
+/** Terminal statuses that count as a failed call in the audit trail. */
+const FAILURE_STATUSES = new Set(['failed', 'error', 'balance-low']);
+/** Delivery order of the non-terminal statuses (later is "more advanced"). */
+const NON_TERMINAL_ORDER = ['scheduled', 'queued', 'initiated', 'ringing', 'in-progress', 'call-disconnected'];
+const MAX_STATUS_HISTORY = 20;
+/** Entry meta keys we manage ourselves (not merged like the payload-derived fields). */
+const AUDIT_ONLY_KEYS = ['executionId', 'status', 'statusHistory', 'deliveryCount', 'receivedAt', 'lastReceivedAt'];
+const MAX_CUSTOM_FIELDS = 30;
+const MAX_CUSTOM_VALUE_CHARS = 1000;
+
+/**
+ * Top-level keys of a standard Bolna execution object (plus the id aliases we accept). Any other
+ * top-level key on an `in-progress` delivery means it is a pre-call webhook with custom fields.
+ */
+const KNOWN_EXECUTION_KEYS = new Set([
+  'id', 'execution_id', 'executionId', 'run_id', 'call_id',
+  'agent_id', 'agentId', 'batch_id', 'campaign_id', 'status', 'call_status', 'smart_status',
+  'conversation_time', 'conversation_duration', 'duration', 'total_cost', 'cost_breakdown', 'usage_breakdown',
+  'transcript', 'transcription', 'summary', 'extracted_data', 'extractedData', 'extractions',
+  'error_message', 'termination_reason', 'answered_by_voice_mail',
+  'user_number', 'agent_number', 'provider', 'request_sid',
+  'created_at', 'updated_at', 'scheduled_at', 'initiated_at', 'rescheduled_at', 'deleted',
+  'retry_count', 'retry_history', 'retry_config', 'workflow_retries', 'rescheduled',
+  'telephony_data', 'context_details', 'transfer_call_data', 'latency_data', 'batch_run_details',
+  'tool_call_logs', 'agent_context_details', 'agent_version_id',
+]);
+
+const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+
+/** First present (not undefined / null / '') value among `keys` of `obj`. */
 const pick = (obj, ...keys) => {
   for (const k of keys) if (obj?.[k] !== undefined && obj[k] !== null && obj[k] !== '') return obj[k];
   return undefined;
@@ -261,15 +325,51 @@ function parseMaybeJson(value) {
   }
 }
 
-const toSeconds = (v) => {
-  const n = Number(v);
-  return Number.isFinite(n) ? n : null;
+const toNumber = (v) => {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (typeof v === 'string' && v.trim() !== '') {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
 };
 
-/** Pulls the fields we audit out of a Bolna post-call payload (tolerant of alternate names). */
+const toText = (v) => (v === undefined || v === null ? null : String(v));
+
+/** "In-Progress" / "in_progress" -> "in-progress". */
+const normalizeStatus = (v) => {
+  const s = String(v ?? '').trim().toLowerCase().replace(/[\s_]+/g, '-');
+  return s || null;
+};
+
+/** Higher = more final. completed > other terminal > non-terminal (by delivery order) > unknown/none. */
+function statusRank(status) {
+  if (!status) return 0;
+  if (status === 'completed') return 100;
+  if (TERMINAL_STATUSES.has(status)) return 50;
+  const i = NON_TERMINAL_ORDER.indexOf(status);
+  return i === -1 ? 5 : i + 1;
+}
+
+/** Truncates a long custom-field value for storage. */
+function shrink(value) {
+  const text = typeof value === 'string' ? value : JSON.stringify(value);
+  return text !== undefined && text.length > MAX_CUSTOM_VALUE_CHARS ? `${text.slice(0, MAX_CUSTOM_VALUE_CHARS)}…` : value;
+}
+
+/**
+ * Pulls the fields we audit out of a Bolna execution webhook body.
+ * Returns `{ executionId, kind: 'post_call' | 'pre_call', status, customFields, callerPhone, fields }`
+ * where `fields` holds the values stored in the audit entry's meta (null = not present in this delivery).
+ */
 export function parsePostCallPayload(body = {}) {
-  const b = body && typeof body === 'object' ? body : {};
-  const executionId = pick(b, 'execution_id', 'executionId', 'id', 'call_id');
+  const b = isObject(body) ? body : {};
+  const telephony = isObject(parseMaybeJson(b.telephony_data)) ? parseMaybeJson(b.telephony_data) : {};
+  const context = isObject(parseMaybeJson(b.context_details)) ? parseMaybeJson(b.context_details) : {};
+
+  const executionId = pick(b, 'id', 'execution_id', 'executionId', 'run_id');
+  const status = normalizeStatus(pick(b, 'status', 'call_status'));
+
   const transcriptRaw = pick(b, 'transcript', 'transcription');
   let transcript = transcriptRaw === undefined ? null : typeof transcriptRaw === 'string' ? transcriptRaw : JSON.stringify(transcriptRaw);
   let transcriptTruncated = false;
@@ -277,43 +377,141 @@ export function parsePostCallPayload(body = {}) {
     transcript = transcript.slice(0, MAX_TRANSCRIPT_CHARS);
     transcriptTruncated = true;
   }
-  const phone = pick(b, 'recipient_phone_number', 'from_number', 'to_number', 'user_number');
+
+  const callType = toText(pick(telephony, 'call_type'))?.toLowerCase() ?? null;
+  const fromNumber = toText(pick(telephony, 'from_number'));
+  const toNumberValue = toText(pick(telephony, 'to_number'));
+  const recipient = toText(pick(context, 'recipient_phone_number'));
+  const userNumber = toText(pick(b, 'user_number'));
+  const agentNumber = toText(pick(b, 'agent_number'));
+
+  // Who is on the other end: inbound -> the caller (from), outbound -> the recipient (to).
+  const candidates =
+    callType === 'inbound'
+      ? [fromNumber, userNumber]
+      : callType === 'outbound'
+        ? [toNumberValue, recipient, userNumber]
+        : [userNumber, recipient, toText(pick(b, 'contact_number', 'recipient_phone_number'))];
+  const callerPhone = candidates.map((c) => normalizePhone(c)).find(Boolean) || null;
+
+  const customKeys = Object.keys(b).filter((k) => !KNOWN_EXECUTION_KEYS.has(k));
+  const customFields = {};
+  for (const k of customKeys.slice(0, MAX_CUSTOM_FIELDS)) customFields[k] = shrink(b[k]);
+
+  const extracted = parseMaybeJson(pick(b, 'extracted_data', 'extractedData', 'extractions'));
+
   return {
     executionId: executionId === undefined ? null : String(executionId),
-    agentId: pick(b, 'agent_id', 'agentId') ?? null,
-    status: pick(b, 'status', 'call_status') ?? null,
-    durationSec: toSeconds(pick(b, 'conversation_duration', 'duration')),
-    summary: pick(b, 'summary') ?? null,
-    extractedData: parseMaybeJson(pick(b, 'extracted_data', 'extractions', 'extractedData')),
-    transcript,
-    transcriptTruncated,
-    callerPhone: phone === undefined ? null : normalizePhone(phone) || null,
+    kind: status === 'in-progress' && customKeys.length > 0 ? 'pre_call' : 'post_call',
+    status,
+    customFields,
+    callerPhone,
+    fields: {
+      agentId: toText(pick(b, 'agent_id', 'agentId')),
+      terminationReason: toText(pick(b, 'termination_reason')),
+      errorMessage: toText(pick(b, 'error_message')),
+      durationSec: toNumber(pick(b, 'conversation_duration')) ?? toNumber(pick(telephony, 'duration')),
+      totalCostCents: toNumber(pick(b, 'total_cost')),
+      summary: toText(pick(b, 'summary')),
+      extractedData: extracted,
+      transcript,
+      transcriptTruncated,
+      callType,
+      fromNumber,
+      toNumber: toNumberValue,
+      recipientPhoneNumber: recipient,
+      userNumber,
+      agentNumber,
+      recordingUrl: toText(pick(telephony, 'recording_url')),
+      hangupBy: toText(pick(telephony, 'hangup_by')),
+      hangupReason: toText(pick(telephony, 'hangup_reason')),
+    },
   };
 }
 
-const inFlight = new Set();
+const isEmpty = (v) =>
+  v === undefined || v === null || v === '' || (Array.isArray(v) && v.length === 0) || (isObject(v) && Object.keys(v).length === 0);
 
-/** Records the audit entry. Idempotent per executionId. Resolves `{ executionId, logged }` or `{ executionId, duplicate }`. */
-export async function recordPostCall(parsed) {
-  const { executionId, callerPhone, ...rest } = parsed;
-  const isPostCall = (m) => m.kind === 'webhook' && m.action === 'post_call' && m.meta?.executionId === executionId;
-
-  if (inFlight.has(executionId) || (await MetricsLogModel.findOne(isPostCall))) {
-    return { executionId, duplicate: true };
+/**
+ * Merges a new delivery into the stored fields.
+ *  - incoming status ranks at least as high as the stored one: its non-empty values overwrite;
+ *  - incoming ranks lower (e.g. a late `in-progress` after `completed`): it may only FILL fields
+ *    that are still empty, never overwrite;
+ *  - empty incoming values never erase stored ones.
+ * `transcriptTruncated` always travels with the transcript it describes.
+ */
+function mergeFields(stored, incoming, incomingWins) {
+  const out = { ...stored };
+  for (const [key, value] of Object.entries(incoming)) {
+    if (key === 'transcriptTruncated') continue;
+    if (isEmpty(value)) continue;
+    if (incomingWins || isEmpty(out[key])) {
+      out[key] = value;
+      if (key === 'transcript') out.transcriptTruncated = incoming.transcriptTruncated;
+    }
   }
-  inFlight.add(executionId);
-  try {
-    const stored = await logMetric({
-      kind: 'webhook',
-      action: 'post_call',
-      callerPhone,
-      success: true,
-      meta: { executionId, ...rest, receivedAt: new Date().toISOString() },
-    });
-    if (!stored) throw new AppError(500, 'Could not record post-call data');
-    return { executionId, logged: true };
-  } finally {
-    inFlight.delete(executionId);
-  }
+  if (out.transcriptTruncated === undefined) out.transcriptTruncated = false;
+  return out;
 }
 
+/**
+ * Records one webhook delivery. Atomic per execution: the lookup and the write happen inside the
+ * metrics repository lock, so concurrent deliveries for one id always end up in a single entry.
+ * Resolves `{ executionId, status, action: 'post_call'|'pre_call', created }` where `status` is the
+ * entry's effective (most final) status after this delivery.
+ */
+export async function recordPostCall(parsed) {
+  const { executionId, kind, status, customFields, callerPhone, fields } = parsed;
+  const now = new Date().toISOString();
+  const match = (m) => m.kind === 'webhook' && m.action === kind && m.meta?.executionId === executionId;
+
+  const { record, created } = await upsertMetric(match, (existing) => {
+    const old = existing?.meta ?? {};
+
+    if (kind === 'pre_call') {
+      return {
+        kind: 'webhook',
+        action: 'pre_call',
+        callerPhone: callerPhone ?? existing?.callerPhone ?? null,
+        success: true,
+        meta: {
+          executionId,
+          status,
+          agentId: fields.agentId ?? old.agentId ?? null,
+          customFields: { ...(old.customFields ?? {}), ...customFields },
+          deliveryCount: (old.deliveryCount ?? 0) + 1,
+          receivedAt: old.receivedAt ?? now,
+          lastReceivedAt: now,
+        },
+      };
+    }
+
+    const oldStatus = old.status ?? null;
+    const incomingWins = !existing || statusRank(status) >= statusRank(oldStatus);
+    const storedFields = { ...old };
+    for (const key of AUDIT_ONLY_KEYS) delete storedFields[key];
+    const merged = mergeFields(storedFields, fields, incomingWins);
+    const finalStatus = incomingWins ? (status ?? oldStatus) : oldStatus;
+
+    const history = Array.isArray(old.statusHistory) ? [...old.statusHistory] : [];
+    if (status && history[history.length - 1]?.status !== status) history.push({ status, receivedAt: now });
+
+    return {
+      kind: 'webhook',
+      action: 'post_call',
+      callerPhone: incomingWins ? (callerPhone ?? existing?.callerPhone ?? null) : (existing?.callerPhone ?? callerPhone ?? null),
+      success: !FAILURE_STATUSES.has(finalStatus),
+      meta: {
+        executionId,
+        status: finalStatus,
+        ...merged,
+        statusHistory: history.slice(-MAX_STATUS_HISTORY),
+        deliveryCount: (old.deliveryCount ?? 0) + 1,
+        receivedAt: old.receivedAt ?? now,
+        lastReceivedAt: now,
+      },
+    };
+  });
+
+  return { executionId, status: record.meta.status ?? null, action: kind, created };
+}

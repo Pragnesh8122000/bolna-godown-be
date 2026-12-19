@@ -5,6 +5,7 @@ import { MOVEMENT_PERMISSION, MOVEMENT_TYPES, PERMISSIONS, ROLES } from '../conf
 import { AppError } from '../utils/AppError.js';
 import { logger } from '../utils/logger.js';
 import { toolReply } from '../utils/voiceResponse.js';
+import { cleanToolBody } from '../utils/toolInput.js';
 
 /** Roles that may record stock movements by voice. */
 const VOICE_MOVEMENT_ROLES = [ROLES.FLOOR_STAFF, ROLES.OWNER];
@@ -76,7 +77,8 @@ async function runTool(req, res, action, handler) {
   const started = process.hrtime.bigint();
   let outcome;
   try {
-    outcome = await handler(req.body && typeof req.body === 'object' ? req.body : {}, req.caller);
+    // Placeholder values ("None", "", unfilled "%(x)s") count as missing (idempotent after cleanToolInput).
+    outcome = await handler(cleanToolBody(req.body), req.caller);
   } catch (err) {
     if (err instanceof AppError && err.statusCode < 500) {
       outcome = { success: false, message: err.message, meta: { error: err.statusCode } };

@@ -1,14 +1,17 @@
-import { InventoryModel, findBySku, skuMatcher } from '../models/inventory.model.js';
+import { InventoryModel, findBySku, skuMatcher, qtySellable, isLowStock } from '../models/inventory.model.js';
 import { findBySku as findMovementsBySku } from '../models/stockMovement.model.js';
 import { EXPIRING_SOON_DAYS } from '../config/constants.js';
 import { conflict, notFound } from '../utils/AppError.js';
 import { fuzzySearch, fuzzySearchWithScores } from '../utils/fuzzySearch.js';
+import { hsnFor } from '../utils/gst.js';
+
+export { qtySellable, isLowStock };
 
 const MS_PER_DAY = 86_400_000;
 // The godown is in India: "today" for expiry purposes is the current calendar day in IST.
 const IST_OFFSET_MS = 330 * 60 * 1000;
 
-const SEARCH_KEYS = ['sku', 'itemName'];
+const SEARCH_KEYS = ['sku', 'item_name'];
 
 /** Whole days from today (IST) to `expiryDate` (negative = already expired). null when no/invalid date. */
 export function daysToExpiry(expiryDate, now = new Date()) {
@@ -19,76 +22,66 @@ export function daysToExpiry(expiryDate, now = new Date()) {
   return Math.round((expiry - today) / MS_PER_DAY);
 }
 
-export const isLowStock = (item) => Number(item.qtyAvailable) <= Number(item.reorderLevel);
-
-/** Item + computed flags `isLowStock`, `isExpiringSoon` (includes already expired), `daysToExpiry`. */
+/**
+ * Stored inventory row + computed (never stored) fields:
+ *   qty_sellable, is_low_stock, is_expiring_soon (includes already expired), days_to_expiry, hsn_code.
+ */
 export function withFlags(item, now = new Date()) {
-  const days = daysToExpiry(item.expiryDate, now);
+  const days = daysToExpiry(item.expiry_date, now);
   return {
     ...item,
-    isLowStock: isLowStock(item),
-    isExpiringSoon: days !== null && days <= EXPIRING_SOON_DAYS,
-    daysToExpiry: days,
+    qty_sellable: qtySellable(item),
+    is_low_stock: isLowStock(item),
+    is_expiring_soon: days !== null && days <= EXPIRING_SOON_DAYS,
+    days_to_expiry: days,
+    hsn_code: hsnFor(item),
   };
 }
 
 /**
  * Inventory list. Filters combine with AND:
- *   search        fuzzy match on sku / itemName (results then ordered by relevance)
- *   lowStock      qtyAvailable <= reorderLevel
- *   expiringSoon  expires within EXPIRING_SOON_DAYS (or already expired); no expiry = excluded
+ *   search         fuzzy match on sku / item_name (results then ordered by relevance)
+ *   low_stock      qty_available <= reorder_level
+ *   expiring_soon  expires within EXPIRING_SOON_DAYS (or already expired); no expiry = excluded
  */
-export async function listInventory({ search, lowStock = false, expiringSoon = false } = {}) {
+export async function listInventory({ search, low_stock = false, expiring_soon = false } = {}) {
   const now = new Date();
   let items = await InventoryModel.findAll();
   if (search && String(search).trim()) items = fuzzySearch(items, String(search).trim(), SEARCH_KEYS);
   let flagged = items.map((item) => withFlags(item, now));
-  if (lowStock) flagged = flagged.filter((item) => item.isLowStock);
-  if (expiringSoon) flagged = flagged.filter((item) => item.isExpiringSoon);
+  if (low_stock) flagged = flagged.filter((item) => item.is_low_stock);
+  if (expiring_soon) flagged = flagged.filter((item) => item.is_expiring_soon);
   return flagged;
 }
 
-/** One SKU with flags and its latest 10 movements (newest first). 404 if unknown. */
+const byNewest = (a, b) => String(b.created_at).localeCompare(String(a.created_at)) || String(b.id).localeCompare(String(a.id));
+
+/** One SKU with computed fields and its latest 10 movements (newest first). 404 if unknown. */
 export async function getItemDetails(sku) {
   const item = await findBySku(sku);
   if (!item) throw notFound(`Item ${String(sku).trim().toUpperCase()} was not found`);
   const movements = await findMovementsBySku(item.sku);
-  movements.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)) || String(b.id).localeCompare(String(a.id)));
-  return { ...withFlags(item), recentMovements: movements.slice(0, 10) };
+  movements.sort(byNewest);
+  return { ...withFlags(item), recent_movements: movements.slice(0, 10) };
 }
 
 /**
- * Adds a new SKU. `data` must already be validated/normalised by the controller
- * (sku uppercase+trimmed, numbers parsed). The duplicate check runs inside the repository lock,
- * so two concurrent creates of the same SKU cannot both succeed (the loser gets 409).
+ * Adds a new SKU. `record` must already be validated and normalised by the controller and have
+ * EXACTLY the inventory columns (money as text). The duplicate check runs inside the repository
+ * lock, so two concurrent creates of the same SKU cannot both succeed (the loser gets 409).
  */
-export async function createItem(data) {
-  const record = {
-    sku: data.sku,
-    itemName: data.itemName,
-    category: data.category ?? null,
-    unit: data.unit,
-    qtyAvailable: data.qtyAvailable,
-    reorderLevel: data.reorderLevel,
-    unitPrice: data.unitPrice,
-    gstRate: data.gstRate,
-    hsnCode: data.hsnCode ?? null,
-    rackLocation: data.rackLocation,
-    expiryDate: data.expiryDate ?? null,
-    supplierName: data.supplierName ?? null,
-    supplierPhone: data.supplierPhone ?? null,
-    updatedAt: new Date().toISOString(),
-  };
+export async function createItem(record) {
+  const row = { ...record, updated_at: new Date().toISOString() };
   const created = await InventoryModel.mutate((items) => {
-    if (items.some(skuMatcher(record.sku))) throw conflict(`An item with SKU ${record.sku} already exists`);
-    items.push(record);
-    return { items, result: record };
+    if (items.some(skuMatcher(row.sku))) throw conflict(`An item with SKU ${row.sku} already exists`);
+    items.push(row);
+    return { items, result: row };
   });
   return withFlags(created);
 }
 
 /**
- * Fuzzy item lookup by spoken/typed name or SKU, best first: [{ item (with flags), score }].
+ * Fuzzy item lookup by spoken/typed name or SKU, best first: [{ item (with computed fields), score }].
  * An exact (case-insensitive) SKU match wins outright.
  */
 export async function searchItems(query) {
@@ -116,9 +109,9 @@ export function classifyMatches(scored, { minScore = 0.55, closeDelta = 0.1 } = 
   return { status: 'multiple', best: null, matches: close.map((s) => s.item) };
 }
 
-/** Items at or below their reorder level (with flags), most depleted first. */
+/** Items at or below their reorder level (with computed fields), most depleted first. */
 export async function listLowStock() {
-  const items = await listInventory({ lowStock: true });
-  const ratio = (i) => (Number(i.reorderLevel) > 0 ? Number(i.qtyAvailable) / Number(i.reorderLevel) : 0);
-  return items.sort((a, b) => ratio(a) - ratio(b) || String(a.itemName).localeCompare(String(b.itemName)));
+  const items = await listInventory({ low_stock: true });
+  const ratio = (i) => (Number(i.reorder_level) > 0 ? Number(i.qty_available) / Number(i.reorder_level) : 0);
+  return items.sort((a, b) => ratio(a) - ratio(b) || String(a.item_name).localeCompare(String(b.item_name)));
 }

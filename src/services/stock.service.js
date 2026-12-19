@@ -1,9 +1,10 @@
 import { InventoryModel, skuMatcher } from '../models/inventory.model.js';
 import { StockMovementModel } from '../models/stockMovement.model.js';
 import { withLocks } from '../models/JsonRepository.js';
-import { MOVEMENT_TYPES } from '../config/constants.js';
+import { randomUUID } from 'node:crypto';
+import { MOVEMENT_SOURCES, MOVEMENT_TYPES } from '../config/constants.js';
 import { badRequest, conflict, notFound } from '../utils/AppError.js';
-import { nextId } from '../utils/id.js';
+import { spokenQty } from '../utils/units.js';
 import { withFlags } from './inventory.service.js';
 
 export const MAX_TEXT_LENGTH = 500;
@@ -35,12 +36,7 @@ function recordableTypes() {
   return ALL_TYPES.filter((t) => t !== MOVEMENT_TYPES.SALE);
 }
 
-const unitWord = (item, qty) => {
-  const unit = String(item.unit || 'unit');
-  if (qty === 1 || /^(kg|g|l|ltr|ml|mtr|m|pcs|nos)$/i.test(unit)) return unit;
-  return /(s|x|ch|sh)$/i.test(unit) ? `${unit}es` : `${unit}s`;
-};
-const qtyText = (item, qty) => `${qty} ${unitWord(item, qty)}`;
+const qtyText = (item, qty) => spokenQty(qty, item.unit);
 
 function parsePositiveInt(value) {
   const ok = typeof value === 'number' || (typeof value === 'string' && value.trim() !== '');
@@ -67,7 +63,7 @@ export async function listMovements({ type, sku, limit = DEFAULT_LIST_LIMIT } = 
   const movements = await StockMovementModel.find(
     (m) => (!type || m.type === type) && (!wantedSku || String(m.sku).toUpperCase() === wantedSku),
   );
-  movements.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)) || String(b.id).localeCompare(String(a.id)));
+  movements.sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)) || String(b.id).localeCompare(String(a.id)));
   const cap = Math.min(Math.max(Number(limit) || DEFAULT_LIST_LIMIT, 1), MAX_LIST_LIMIT);
   return movements.slice(0, cap);
 }
@@ -76,18 +72,19 @@ export async function listMovements({ type, sku, limit = DEFAULT_LIST_LIMIT } = 
  * THE single place where manual stock movements are applied (HTTP endpoint and Bolna voice tool).
  * Permission checks are the caller's job; everything else is validated here.
  *
- *   recordMovement({ type, sku, qty, toLocation, reason, reference }, { actorId, source })
+ *   recordMovement({ type, sku, qty, to_location, reason, reference }, { actor_id, source })
  *     type        INWARD | DAMAGE | TRANSFER (case-insensitive; SALE rejected)
- *     INWARD      qty positive integer, adds to qtyAvailable (rack unchanged)
- *     DAMAGE      qty positive integer, subtracts (409 if more than available), reason required
- *     TRANSFER    toLocation required and different from the current rack; qty ignored (the
- *                 movement records the full current quantity)
+ *     INWARD      qty positive integer, adds to qty_available (rack unchanged)
+ *     DAMAGE      qty positive integer, subtracts from qty_available (409 if more than
+ *                 qty_available), reason required. qty_reserved is never changed.
+ *     TRANSFER    to_location required and different from the current rack (case-insensitive);
+ *                 qty ignored (the movement records the full current qty_available)
  *     source      'api' (default) | 'voice'
- *   -> { movement, item }  (item = updated inventory row with isLowStock/isExpiringSoon/daysToExpiry)
+ *   -> { movement, item }  (item = updated inventory row with the computed fields of withFlags)
  *
  * Inventory and movement log are changed together under withLocks (all-or-nothing).
  */
-export async function recordMovement(input = {}, { actorId = null, source = 'api' } = {}) {
+export async function recordMovement(input = {}, { actor_id: actorId = null, source = MOVEMENT_SOURCES.API } = {}) {
   const type = parseMovementType(input.type);
   const skuText = typeof input.sku === 'string' ? input.sku.trim() : '';
   if (!skuText) throw badRequest('Please specify which item (SKU) this is for', { field: 'sku' });
@@ -104,13 +101,13 @@ export async function recordMovement(input = {}, { actorId = null, source = 'api
     throw badRequest('A reason is required for a damage entry', { field: 'reason' });
   }
   if (type === MOVEMENT_TYPES.TRANSFER) {
-    const target = optionalText(input.toLocation, 'toLocation');
-    if (!target) throw badRequest('Please give the new rack location to move the stock to', { field: 'toLocation' });
-    toLocation = target.toUpperCase();
+    const target = optionalText(input.to_location, 'to_location');
+    if (!target) throw badRequest('Please give the new rack location to move the stock to', { field: 'to_location' });
+    toLocation = target;
   }
 
   const performedBy = actorId ?? null;
-  const origin = source === 'voice' ? 'voice' : 'api';
+  const origin = source === MOVEMENT_SOURCES.VOICE ? MOVEMENT_SOURCES.VOICE : MOVEMENT_SOURCES.API;
 
   return withLocks([InventoryModel, StockMovementModel], async (tx) => {
     const inventory = await tx.read(InventoryModel);
@@ -120,44 +117,44 @@ export async function recordMovement(input = {}, { actorId = null, source = 'api
     const item = inventory[index];
     const now = new Date().toISOString();
     const movement = {
+      id: randomUUID(),
       type,
       sku: item.sku,
-      itemName: item.itemName,
       qty,
-      fromLocation: null,
-      toLocation: null,
+      from_location: null,
+      to_location: null,
       reason,
       reference,
-      performedBy,
+      performed_by: performedBy,
       source: origin,
-      createdAt: now,
+      created_at: now,
     };
 
     if (type === MOVEMENT_TYPES.INWARD) {
-      item.qtyAvailable += qty;
-      movement.toLocation = item.rackLocation;
+      item.qty_available += qty;
+      movement.to_location = item.rack_location;
     } else if (type === MOVEMENT_TYPES.DAMAGE) {
-      if (qty > item.qtyAvailable) {
+      if (qty > item.qty_available) {
         throw conflict(
-          `Cannot record damage of ${qtyText(item, qty)} for ${item.itemName}, only ${qtyText(item, item.qtyAvailable)} in stock`,
-          { available: item.qtyAvailable, requested: qty },
+          `Cannot record damage of ${qtyText(item, qty)} for ${item.item_name}, only ${qtyText(item, item.qty_available)} in stock`,
+          { qty_available: item.qty_available, requested: qty },
         );
       }
-      item.qtyAvailable -= qty;
-      movement.fromLocation = item.rackLocation;
+      item.qty_available -= qty;
+      movement.from_location = item.rack_location;
     } else {
-      if (sameRack(toLocation, item.rackLocation)) {
-        throw badRequest(`${item.itemName} is already at rack ${item.rackLocation}`, { field: 'toLocation' });
+      if (sameRack(toLocation, item.rack_location)) {
+        throw badRequest(`${item.item_name} is already at rack ${item.rack_location}`, { field: 'to_location' });
       }
-      movement.qty = item.qtyAvailable;
-      movement.fromLocation = item.rackLocation;
-      movement.toLocation = toLocation;
-      item.rackLocation = toLocation;
+      movement.qty = item.qty_available;
+      movement.from_location = item.rack_location;
+      movement.to_location = toLocation;
+      item.rack_location = toLocation;
     }
-    item.updatedAt = now;
+    item.updated_at = now;
 
     const movements = await tx.read(StockMovementModel);
-    const saved = { id: nextId('MOV', movements), ...movement };
+    const saved = movement;
     movements.push(saved);
 
     tx.write(InventoryModel, inventory);

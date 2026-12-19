@@ -151,8 +151,8 @@ export class JsonRepository {
 
   /**
    * Append an item. `itemOrFn` may be an object, or `(items) => object` evaluated under the
-   * lock — use the function form to derive sequential ids safely:
-   *   await repo.insert((items) => ({ id: nextId('MOV', items), ...rest }))
+   * lock — use the function form to derive sequential document numbers safely:
+   *   await repo.insert((items) => ({ id: randomUUID(), po_number: nextDocumentNumber('PO', items, 'po_number'), ...rest }))
    * Returns a copy of the inserted item.
    */
   insert(itemOrFn) {
@@ -267,6 +267,9 @@ export class JsonRepository {
  *    Plain methods of repos NOT in the list are fine (e.g. logging a metric).
  *  - Do not nest withLocks over the same repos (also detected and rejected).
  *  - Plain repo methods called outside withLocks simply queue behind the transaction.
+ *  - Staged writes are flushed in the order tx.write() was first called for each repo. Write
+ *    child tables (invoice_items) before their parent (invoices) so a lock-free reader that sees
+ *    the parent row always finds its lines.
  *  - Flushing several files is not atomic across files: if the disk fails mid-flush some files
  *    may be written. Acceptable for this JSON-file store.
  */

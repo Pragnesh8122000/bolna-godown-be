@@ -58,11 +58,11 @@ export async function outboundAlert(req, res) {
 
 /**
  * POST /api/bolna/post-call-webhook (Bolna execution webhook, sent on EVERY status change of a call)
- * -> 200 { success, data: { executionId, status, action: 'post_call'|'pre_call', created } }
+ * -> 200 { success, data: { execution_id, status, action: 'post_call'|'pre_call', created } }
  */
 export async function postCallWebhook(req, res) {
   const parsed = bolnaService.parsePostCallPayload(req.body);
-  if (!parsed.executionId) throw badRequest('Execution id is required (id)');
+  if (!parsed.execution_id) throw badRequest('Execution id is required (id)');
   const data = await bolnaService.recordPostCall(parsed);
   res.json({ success: true, data });
 }

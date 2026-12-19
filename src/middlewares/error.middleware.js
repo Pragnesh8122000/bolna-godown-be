@@ -12,11 +12,13 @@ export function errorHandler(err, req, res, _next) {
   let status = 500;
   let message = 'Internal server error';
   let details;
+  let headers;
 
   if (err instanceof AppError) {
     status = err.statusCode;
     message = err.message;
     details = err.details;
+    headers = err.headers;
   } else if (err?.type === 'entity.parse.failed') {
     status = 400;
     message = 'Malformed JSON body';
@@ -36,6 +38,7 @@ export function errorHandler(err, req, res, _next) {
   }
 
   if (res.headersSent) return undefined;
+  if (headers) res.set(headers);
   const error = { message };
   if (details !== undefined) error.details = details;
   return res.status(status).json({ success: false, error });

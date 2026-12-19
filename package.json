@@ -11,7 +11,10 @@
   "scripts": {
     "start": "node src/server.js",
     "dev": "nodemon --watch src --ext js,json --ignore src/stubs/ --ignore logs/ src/server.js",
-    "seed": "node scripts/seed-passwords.js"
+    "seed": "node scripts/seed-pins.js",
+    "bolna:setup": "node scripts/fill-bolna-setup.js",
+    "bolna:sync": "node scripts/bolna-sync.js",
+    "docs:bolna": "node scripts/gen-bolna-docs.js"
   },
   "dependencies": {
     "bcryptjs": "^3.0.3",

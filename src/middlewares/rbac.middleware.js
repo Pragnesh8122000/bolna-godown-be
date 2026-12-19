@@ -17,7 +17,7 @@ export function requireAnyPermission(...permissions) {
   return (req, _res, next) => {
     if (!req.user) return next(unauthorized('Authentication required'));
     if (!wanted.some((p) => req.user.permissions?.includes(p))) {
-      return next(forbidden('Forbidden', { requiredAny: wanted }));
+      return next(forbidden('Forbidden', { required_any: wanted }));
     }
     return next();
   };

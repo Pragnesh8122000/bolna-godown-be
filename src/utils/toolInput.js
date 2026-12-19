@@ -7,7 +7,8 @@
  */
 
 const PLACEHOLDERS = new Set(['none', 'null', 'undefined', 'nil']);
-const UNFILLED_TEMPLATE = /^%\([^)]*\)[sif]$/i;
+// `%(name)s` (unfilled param placeholder) or `{name}` / `{{name}}` (unfilled prompt variable).
+const UNFILLED_TEMPLATE = /^(?:%\([^)]*\)[sif]|\{\{?\s*[a-z_][a-z0-9_]*\s*\}?\})$/i;
 
 const isPlainObject = (v) => v !== null && typeof v === 'object' && Object.getPrototypeOf(v) === Object.prototype;
 

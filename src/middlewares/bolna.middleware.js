@@ -1,7 +1,8 @@
 import { timingSafeEqual, createHash } from 'node:crypto';
 import { env } from '../config/env.js';
 import { unauthorized } from '../utils/AppError.js';
-import { findByPhone, toPublicUser } from '../models/user.model.js';
+import { findByPhone, toPublicUser } from '../models/staffUser.model.js';
+import { permissionsForRole } from '../config/constants.js';
 import { normalizePhone } from '../utils/phone.js';
 import { cleanToolBody } from '../utils/toolInput.js';
 
@@ -36,7 +37,8 @@ function hasValidSecret(req) {
 }
 
 function readCallerPhone(req) {
-  const pick = (src) => src?.contact_number ?? src?.callerPhone;
+  // contact_number is what Bolna sends; caller_phone / callerPhone are accepted aliases.
+  const pick = (src) => src?.contact_number ?? src?.caller_phone ?? src?.callerPhone;
   const raw = pick(req.body) ?? pick(req.query);
   return raw === undefined || raw === null ? '' : String(raw);
 }
@@ -48,10 +50,11 @@ export function verifyBolnaSecretOnly(req, _res, next) {
 }
 
 /**
- * Checks the shared secret (`x-bolna-secret` or `Authorization: Bearer`), then resolves the caller from `contact_number` / `callerPhone`
- * (req.body first, then req.query) against users.json. Sets:
- *   req.caller = { authorized, phone, user (no passwordHash) | null, role, permissions }
- * Unknown / missing / inactive phone is NOT a 401: authorized=false, role=null, permissions=[]
+ * Checks the shared secret (`x-bolna-secret` or `Authorization: Bearer`), then resolves the caller from
+ * `contact_number` (aliases `caller_phone`, `callerPhone`; req.body first, then req.query) against
+ * staff_users.phone (last 10 digits). Sets:
+ *   req.caller = { authorized, phone, user (no pin_hash) | null, role, permissions (from role) }
+ * Unknown / missing phone is NOT a 401: authorized=false, role=null, permissions=[]
  * so tool controllers can answer politely via toolReply().
  */
 export async function verifyBolnaAuth(req, _res, next) {
@@ -60,14 +63,13 @@ export async function verifyBolnaAuth(req, _res, next) {
   const rawPhone = readCallerPhone(req);
   const phone = normalizePhone(rawPhone);
   const user = phone ? await findByPhone(phone) : null;
-  const active = Boolean(user && user.active);
 
   req.caller = {
-    authorized: active,
+    authorized: Boolean(user),
     phone: phone || null,
-    user: active ? toPublicUser(user) : null,
-    role: active ? user.role : null,
-    permissions: active ? [...(user.permissions ?? [])] : [],
+    user: user ? toPublicUser(user) : null,
+    role: user ? user.role : null,
+    permissions: user ? permissionsForRole(user.role) : [],
   };
   return next();
 }

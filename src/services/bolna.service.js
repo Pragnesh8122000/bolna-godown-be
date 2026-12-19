@@ -1,10 +1,10 @@
 import { env } from '../config/env.js';
-import { BOLNA_BASE_URL, WAREHOUSE } from '../config/constants.js';
+import { BOLNA_BASE_URL, PO_STATUS, WAREHOUSE, permissionsForRole } from '../config/constants.js';
 import { AppError, badRequest, notFound } from '../utils/AppError.js';
 import { logger } from '../utils/logger.js';
-import { findByPhone } from '../models/user.model.js';
-import { InventoryModel, findBySku } from '../models/inventory.model.js';
-import { PurchaseOrderModel } from '../models/purchaseOrder.model.js';
+import { findByPhone } from '../models/staffUser.model.js';
+import { InventoryModel, findBySku, isLowStock, qtySellable } from '../models/inventory.model.js';
+import { PurchaseOrderModel, PurchaseOrderItemModel, withItems } from '../models/purchaseOrder.model.js';
 import { getProfile } from './auth.service.js';
 import { logMetric, upsertMetric } from './metrics.service.js';
 import { normalizePhone, toE164 } from '../utils/phone.js';
@@ -111,27 +111,27 @@ const UNKNOWN_CALLER = Object.freeze({
 
 /**
  * Flat string map for Bolna's inbound caller identification (each key becomes a prompt variable).
- * Never throws for unknown callers. `contact_number` is E.164 ("+" + digits): as stored on the
- * user for a known caller, the incoming number otherwise ("" when none). A "+" that arrived raw in
+ * Never throws for unknown callers. `contact_number` is E.164 ("+" + digits): staff_users.phone for
+ * a known caller, the incoming number otherwise ("" when none). permissions come from the role. A "+" that arrived raw in
  * the query string and was decoded to a space is fine: only digits matter.
  */
 export async function lookupCaller(contactNumber) {
   const user = normalizePhone(contactNumber) ? await findByPhone(contactNumber) : null;
-  if (!user || !user.active) return { ...UNKNOWN_CALLER, contact_number: toE164(contactNumber) };
+  if (!user) return { ...UNKNOWN_CALLER, contact_number: toE164(contactNumber) };
   return {
     authorized: 'true',
     caller_name: String(user.name ?? ''),
     caller_role: String(user.role ?? ''),
-    warehouse_name: String(user.warehouseName ?? ''),
-    permissions: (user.permissions ?? []).join(','),
-    contact_number: toE164(user.contact_number, { assumeIndia: true }),
+    warehouse_name: String(user.warehouse_name ?? ''),
+    permissions: permissionsForRole(user.role).join(','),
+    contact_number: toE164(user.phone, { assumeIndia: true }),
   };
 }
 
 // ---------------------------------------------------------------- web call session
 
 /**
- * Starts a browser voice session for the logged-in user (profile read fresh from users.json).
+ * Starts a browser voice session for the logged-in user (profile read fresh from staff_users.json).
  * Identity comes only from the server-side profile, never from the client request.
  * Resolves to Bolna's `{ status, body }` unchanged.
  */
@@ -143,9 +143,9 @@ export async function startWebCallSession(userId) {
     user_id: String(profile.id ?? ''),
     caller_name: String(profile.name ?? ''),
     caller_role: String(profile.role ?? ''),
-    warehouse_name: String(profile.warehouseName ?? ''),
+    warehouse_name: String(profile.warehouse_name ?? ''),
     permissions: (profile.permissions ?? []).join(','),
-    contact_number: toE164(profile.contact_number, { assumeIndia: true }),
+    contact_number: toE164(profile.phone, { assumeIndia: true }),
   });
 }
 
@@ -167,7 +167,17 @@ export function normalizeRecipientPhone(value) {
   return `+${digits}`;
 }
 
-const lowStockItems = (items) => items.filter((i) => Number(i.qtyAvailable) <= Number(i.reorderLevel));
+/** Alert-context view of one inventory row (prompt variables, snake_case). */
+const alertItem = (item) => ({
+  sku: item.sku,
+  item_name: item.item_name,
+  qty_available: item.qty_available,
+  qty_reserved: item.qty_reserved,
+  qty_sellable: qtySellable(item),
+  reorder_level: item.reorder_level,
+  rack_location: item.rack_location,
+  unit: item.unit,
+});
 
 async function buildAlertContext({ alertType, sku, context, recipientPhone }) {
   const extra = context && typeof context === 'object' && !Array.isArray(context) ? context : {};
@@ -177,45 +187,34 @@ async function buildAlertContext({ alertType, sku, context, recipientPhone }) {
     if (sku) {
       const item = await findBySku(sku);
       if (!item) throw notFound(`SKU not found: ${sku}`);
-      derived = {
-        sku: item.sku,
-        itemName: item.itemName,
-        qtyAvailable: item.qtyAvailable,
-        reorderLevel: item.reorderLevel,
-        rackLocation: item.rackLocation,
-        supplierName: item.supplierName,
-      };
+      derived = alertItem(item);
     } else {
-      const all = lowStockItems(await InventoryModel.findAll());
-      const top = all.slice(0, LOW_STOCK_CAP).map((i) => ({
-        sku: i.sku,
-        itemName: i.itemName,
-        qtyAvailable: i.qtyAvailable,
-        reorderLevel: i.reorderLevel,
-        rackLocation: i.rackLocation,
-        supplierName: i.supplierName,
-      }));
+      const all = (await InventoryModel.findAll()).filter(isLowStock);
+      const top = all.slice(0, LOW_STOCK_CAP).map(alertItem);
       derived = {
-        lowStockCount: all.length,
-        lowStockItems: top,
-        lowStockSummary: top.map((i) => `${i.itemName} (${i.qtyAvailable}/${i.reorderLevel})`).join('; '),
+        low_stock_count: all.length,
+        low_stock_items: top,
+        low_stock_summary: top.map((i) => `${i.item_name} (${i.qty_available}/${i.reorder_level})`).join('; '),
       };
     }
   } else if (alertType === 'supplier_delivery_check') {
     const wanted = normalizePhone(recipientPhone);
-    const pos = await PurchaseOrderModel.find(
-      (p) => String(p.status).toUpperCase() === 'OPEN' && normalizePhone(p.supplierPhone) === wanted,
-    );
+    const lines = await PurchaseOrderItemModel.findAll();
+    const pos = (
+      await PurchaseOrderModel.find(
+        (p) => String(p.status).toUpperCase() === PO_STATUS.OPEN && wanted && normalizePhone(p.supplier_phone) === wanted,
+      )
+    ).map((p) => withItems(p, lines));
     derived = {
-      openPurchaseOrders: pos.map((p) => ({
-        poNumber: p.poNumber,
-        supplierName: p.supplierName,
+      open_purchase_orders: pos.map((p) => ({
+        po_number: p.po_number,
+        supplier_name: p.supplier_name,
         total: p.total,
-        createdAt: p.createdAt,
-        items: (p.items ?? []).map((i) => ({ sku: i.sku, itemName: i.itemName, qty: i.qty })),
+        created_at: p.created_at,
+        items: p.items.map((i) => ({ sku: i.sku, item_name: i.item_name, qty: i.qty })),
       })),
     };
-    if (pos[0]) derived.supplierName = pos[0].supplierName;
+    if (pos[0]) derived.supplier_name = pos[0].supplier_name;
   }
   // Server-derived data wins over caller-supplied free-form context.
   return { ...extra, ...derived };
@@ -237,7 +236,7 @@ export async function sendOutboundAlert({ user, recipientPhone, alertType, messa
     ...alertContext,
     contact_number: recipientPhoneNumber,
     triggered_by: profile.name || profile.id,
-    warehouse_name: profile.warehouseName || WAREHOUSE.name,
+    warehouse_name: profile.warehouse_name || WAREHOUSE.name,
   };
 
   let call;
@@ -247,22 +246,22 @@ export async function sendOutboundAlert({ user, recipientPhone, alertType, messa
     logMetric({
       kind: 'tool',
       action: 'outbound_alert',
-      callerPhone: recipientPhoneNumber,
-      userId: user.id,
-      latencyMs: Number(process.hrtime.bigint() - started) / 1e6,
+      caller_phone: recipientPhoneNumber,
+      user_id: user.id,
+      latency_ms: Number(process.hrtime.bigint() - started) / 1e6,
       success: false,
-      meta: { alertType, error: err.message, status: err.statusCode },
+      meta: { alert_type: alertType, error: err.message, status_code: err.statusCode },
     });
     throw err;
   }
   logMetric({
     kind: 'tool',
     action: 'outbound_alert',
-    callerPhone: recipientPhoneNumber,
-    userId: user.id,
-    latencyMs: Number(process.hrtime.bigint() - started) / 1e6,
+    caller_phone: recipientPhoneNumber,
+    user_id: user.id,
+    latency_ms: Number(process.hrtime.bigint() - started) / 1e6,
     success: true,
-    meta: { alertType, sku: sku ?? null },
+    meta: { alert_type: alertType, sku: sku ?? null },
   });
   return { call, alert: { recipient_phone_number: recipientPhoneNumber, ...alert } };
 }
@@ -285,7 +284,7 @@ const FAILURE_STATUSES = new Set(['failed', 'error', 'balance-low']);
 const NON_TERMINAL_ORDER = ['scheduled', 'queued', 'initiated', 'ringing', 'in-progress', 'call-disconnected'];
 const MAX_STATUS_HISTORY = 20;
 /** Entry meta keys we manage ourselves (not merged like the payload-derived fields). */
-const AUDIT_ONLY_KEYS = ['executionId', 'status', 'statusHistory', 'deliveryCount', 'receivedAt', 'lastReceivedAt'];
+const AUDIT_ONLY_KEYS = ['execution_id', 'status', 'status_history', 'delivery_count', 'received_at', 'last_received_at'];
 const MAX_CUSTOM_FIELDS = 30;
 const MAX_CUSTOM_VALUE_CHARS = 1000;
 
@@ -359,7 +358,7 @@ function shrink(value) {
 
 /**
  * Pulls the fields we audit out of a Bolna execution webhook body.
- * Returns `{ executionId, kind: 'post_call' | 'pre_call', status, customFields, callerPhone, fields }`
+ * Returns `{ execution_id, kind: 'post_call' | 'pre_call', status, custom_fields, caller_phone, fields }`
  * where `fields` holds the values stored in the audit entry's meta (null = not present in this delivery).
  */
 export function parsePostCallPayload(body = {}) {
@@ -401,30 +400,30 @@ export function parsePostCallPayload(body = {}) {
   const extracted = parseMaybeJson(pick(b, 'extracted_data', 'extractedData', 'extractions'));
 
   return {
-    executionId: executionId === undefined ? null : String(executionId),
+    execution_id: executionId === undefined ? null : String(executionId),
     kind: status === 'in-progress' && customKeys.length > 0 ? 'pre_call' : 'post_call',
     status,
-    customFields,
-    callerPhone,
+    custom_fields: customFields,
+    caller_phone: callerPhone,
     fields: {
-      agentId: toText(pick(b, 'agent_id', 'agentId')),
-      terminationReason: toText(pick(b, 'termination_reason')),
-      errorMessage: toText(pick(b, 'error_message')),
-      durationSec: toNumber(pick(b, 'conversation_duration')) ?? toNumber(pick(telephony, 'duration')),
-      totalCostCents: toNumber(pick(b, 'total_cost')),
+      agent_id: toText(pick(b, 'agent_id', 'agentId')),
+      termination_reason: toText(pick(b, 'termination_reason')),
+      error_message: toText(pick(b, 'error_message')),
+      duration_sec: toNumber(pick(b, 'conversation_duration')) ?? toNumber(pick(telephony, 'duration')),
+      total_cost_cents: toNumber(pick(b, 'total_cost')),
       summary: toText(pick(b, 'summary')),
-      extractedData: extracted,
+      extracted_data: extracted,
       transcript,
-      transcriptTruncated,
-      callType,
-      fromNumber,
-      toNumber: toNumberValue,
-      recipientPhoneNumber: recipient,
-      userNumber,
-      agentNumber,
-      recordingUrl: toText(pick(telephony, 'recording_url')),
-      hangupBy: toText(pick(telephony, 'hangup_by')),
-      hangupReason: toText(pick(telephony, 'hangup_reason')),
+      transcript_truncated: transcriptTruncated,
+      call_type: callType,
+      from_number: fromNumber,
+      to_number: toNumberValue,
+      recipient_phone_number: recipient,
+      user_number: userNumber,
+      agent_number: agentNumber,
+      recording_url: toText(pick(telephony, 'recording_url')),
+      hangup_by: toText(pick(telephony, 'hangup_by')),
+      hangup_reason: toText(pick(telephony, 'hangup_reason')),
     },
   };
 }
@@ -438,32 +437,32 @@ const isEmpty = (v) =>
  *  - incoming ranks lower (e.g. a late `in-progress` after `completed`): it may only FILL fields
  *    that are still empty, never overwrite;
  *  - empty incoming values never erase stored ones.
- * `transcriptTruncated` always travels with the transcript it describes.
+ * `transcript_truncated` always travels with the transcript it describes.
  */
 function mergeFields(stored, incoming, incomingWins) {
   const out = { ...stored };
   for (const [key, value] of Object.entries(incoming)) {
-    if (key === 'transcriptTruncated') continue;
+    if (key === 'transcript_truncated') continue;
     if (isEmpty(value)) continue;
     if (incomingWins || isEmpty(out[key])) {
       out[key] = value;
-      if (key === 'transcript') out.transcriptTruncated = incoming.transcriptTruncated;
+      if (key === 'transcript') out.transcript_truncated = incoming.transcript_truncated;
     }
   }
-  if (out.transcriptTruncated === undefined) out.transcriptTruncated = false;
+  if (out.transcript_truncated === undefined) out.transcript_truncated = false;
   return out;
 }
 
 /**
  * Records one webhook delivery. Atomic per execution: the lookup and the write happen inside the
  * metrics repository lock, so concurrent deliveries for one id always end up in a single entry.
- * Resolves `{ executionId, status, action: 'post_call'|'pre_call', created }` where `status` is the
+ * Resolves `{ execution_id, status, action: 'post_call'|'pre_call', created }` where `status` is the
  * entry's effective (most final) status after this delivery.
  */
 export async function recordPostCall(parsed) {
-  const { executionId, kind, status, customFields, callerPhone, fields } = parsed;
+  const { execution_id: executionId, kind, status, custom_fields: customFields, caller_phone: callerPhone, fields } = parsed;
   const now = new Date().toISOString();
-  const match = (m) => m.kind === 'webhook' && m.action === kind && m.meta?.executionId === executionId;
+  const match = (m) => m.kind === 'webhook' && m.action === kind && m.meta?.execution_id === executionId;
 
   const { record, created } = await upsertMetric(match, (existing) => {
     const old = existing?.meta ?? {};
@@ -472,16 +471,16 @@ export async function recordPostCall(parsed) {
       return {
         kind: 'webhook',
         action: 'pre_call',
-        callerPhone: callerPhone ?? existing?.callerPhone ?? null,
+        caller_phone: callerPhone ?? existing?.caller_phone ?? null,
         success: true,
         meta: {
-          executionId,
+          execution_id: executionId,
           status,
-          agentId: fields.agentId ?? old.agentId ?? null,
-          customFields: { ...(old.customFields ?? {}), ...customFields },
-          deliveryCount: (old.deliveryCount ?? 0) + 1,
-          receivedAt: old.receivedAt ?? now,
-          lastReceivedAt: now,
+          agent_id: fields.agent_id ?? old.agent_id ?? null,
+          custom_fields: { ...(old.custom_fields ?? {}), ...customFields },
+          delivery_count: (old.delivery_count ?? 0) + 1,
+          received_at: old.received_at ?? now,
+          last_received_at: now,
         },
       };
     }
@@ -493,25 +492,25 @@ export async function recordPostCall(parsed) {
     const merged = mergeFields(storedFields, fields, incomingWins);
     const finalStatus = incomingWins ? (status ?? oldStatus) : oldStatus;
 
-    const history = Array.isArray(old.statusHistory) ? [...old.statusHistory] : [];
-    if (status && history[history.length - 1]?.status !== status) history.push({ status, receivedAt: now });
+    const history = Array.isArray(old.status_history) ? [...old.status_history] : [];
+    if (status && history[history.length - 1]?.status !== status) history.push({ status, received_at: now });
 
     return {
       kind: 'webhook',
       action: 'post_call',
-      callerPhone: incomingWins ? (callerPhone ?? existing?.callerPhone ?? null) : (existing?.callerPhone ?? callerPhone ?? null),
+      caller_phone: incomingWins ? (callerPhone ?? existing?.caller_phone ?? null) : (existing?.caller_phone ?? callerPhone ?? null),
       success: !FAILURE_STATUSES.has(finalStatus),
       meta: {
-        executionId,
+        execution_id: executionId,
         status: finalStatus,
         ...merged,
-        statusHistory: history.slice(-MAX_STATUS_HISTORY),
-        deliveryCount: (old.deliveryCount ?? 0) + 1,
-        receivedAt: old.receivedAt ?? now,
-        lastReceivedAt: now,
+        status_history: history.slice(-MAX_STATUS_HISTORY),
+        delivery_count: (old.delivery_count ?? 0) + 1,
+        received_at: old.received_at ?? now,
+        last_received_at: now,
       },
     };
   });
 
-  return { executionId, status: record.meta.status ?? null, action: kind, created };
+  return { execution_id: executionId, status: record.meta.status ?? null, action: kind, created };
 }

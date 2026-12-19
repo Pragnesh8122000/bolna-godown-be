@@ -1,19 +1,11 @@
 import PDFDocument from 'pdfkit';
 import { WAREHOUSE, INVOICE_STATUS } from '../config/constants.js';
+import { formatIndianNumber, toPaise } from '../utils/money.js';
+import { stateCodeFromGstin, stateLabel } from '../utils/gst.js';
+
+export { formatIndianNumber };
 
 // ---------------------------------------------------------------- formatting helpers
-
-/** Indian digit grouping with 2 decimals, e.g. 1234567.5 -> "12,34,567.50". */
-export function formatIndianNumber(value) {
-  const n = Math.round(Number(value || 0) * 100);
-  const negative = n < 0;
-  const abs = Math.abs(n);
-  const rupees = String(Math.floor(abs / 100));
-  const paise = String(abs % 100).padStart(2, '0');
-  const last3 = rupees.slice(-3);
-  const rest = rupees.slice(0, -3).replace(/\B(?=(\d{2})+(?!\d))/g, ',');
-  return `${negative ? '-' : ''}${rest ? `${rest},${last3}` : last3}.${paise}`;
-}
 
 const ONES = [
   '', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine', 'Ten', 'Eleven', 'Twelve',
@@ -53,9 +45,9 @@ export function integerToIndianWords(value) {
   return parts.join(' ');
 }
 
-/** 30919.5 -> "Rupees Thirty Thousand Nine Hundred Nineteen and Fifty Paise Only". */
+/** "30919.50" -> "Rupees Thirty Thousand Nine Hundred Nineteen and Fifty Paise Only". */
 export function amountInWords(amount) {
-  const totalPaise = Math.round(Math.abs(Number(amount) || 0) * 100);
+  const totalPaise = Math.abs(toPaise(amount ?? 0));
   const rupees = Math.floor(totalPaise / 100);
   const paise = totalPaise % 100;
   const words = `Rupees ${integerToIndianWords(rupees)}`;
@@ -88,7 +80,7 @@ const COLUMNS = [
   { key: 'qty', label: 'Qty', width: 32, align: 'right' },
   { key: 'rate', label: 'Rate', width: 55, align: 'right' },
   { key: 'taxable', label: 'Taxable Value', width: 65, align: 'right' },
-  { key: 'gstRate', label: 'GST %', width: 35, align: 'right' },
+  { key: 'gst_percent', label: 'GST %', width: 35, align: 'right' },
   { key: 'gstAmt', label: 'GST Amt', width: 58, align: 'right' },
   { key: 'total', label: 'Total', width: 77, align: 'right' },
 ];
@@ -120,15 +112,15 @@ function drawTableHeader(doc, y) {
 
 function cellValues(line, index) {
   return {
-    idx: String(index + 1),
-    item: `${line.itemName ?? ''}\n${line.sku ?? ''}`,
-    hsn: line.hsnCode ?? '-',
+    idx: String(line.line_no ?? index + 1),
+    item: `${line.item_name ?? ''}\n${line.sku ?? ''}`,
+    hsn: line.hsn_code ?? '-',
     qty: String(line.qty),
-    rate: formatIndianNumber(line.unitPrice),
-    taxable: formatIndianNumber(line.lineSubtotal),
-    gstRate: `${Number(line.gstRate)}%`,
-    gstAmt: formatIndianNumber(line.lineGst),
-    total: formatIndianNumber(line.lineTotal),
+    rate: formatIndianNumber(line.unit_price),
+    taxable: formatIndianNumber(line.line_subtotal),
+    gst_percent: `${Number(line.gst_percent)}%`,
+    gstAmt: formatIndianNumber(line.line_gst),
+    total: formatIndianNumber(line.line_total),
   };
 }
 
@@ -168,15 +160,16 @@ function drawHeader(doc, { invoice, customer, seller, isDraft }) {
   y = doc.y + 2;
   textAt(doc, `GSTIN: ${seller.gstin}`, left, y, { width: half });
   y = doc.y + 2;
-  textAt(doc, `State: ${seller.state} (${seller.stateCode})`, left, y, { width: half });
+  textAt(doc, `State: ${seller.state} (${seller.state_code})`, left, y, { width: half });
   const sellerBottom = doc.y;
 
   const metaX = left + width / 2 + 10;
   const meta = [
-    ['Invoice No.', invoice.invoiceNumber],
-    ['Invoice Date', formatDate(invoice.finalizedAt ?? invoice.createdAt)],
+    ['Invoice No.', invoice.invoice_number],
+    ['Invoice Date', formatDate(invoice.finalized_at ?? invoice.created_at)],
     ['Status', invoice.status],
-    ['Place of Supply', invoice.placeOfSupply ?? '-'],
+    ['Place of Supply', stateLabel(invoice.place_of_supply)],
+    ['Supply Type', String(invoice.place_of_supply) === seller.state_code ? 'Intra-state (CGST + SGST)' : 'Inter-state (IGST)'],
   ];
   let my = top;
   for (const [label, value] of meta) {
@@ -196,18 +189,20 @@ function drawHeader(doc, { invoice, customer, seller, isDraft }) {
   textAt(doc, 'Bill To', left, y, { width });
   y = doc.y + 2;
   doc.font('Helvetica-Bold').fontSize(10);
-  textAt(doc, customer?.name ?? invoice.customerName ?? '-', left, y, { width });
+  textAt(doc, invoice.customer_name ?? customer?.name ?? '-', left, y, { width });
   y = doc.y + 1;
   doc.font('Helvetica').fontSize(9);
-  const gstin = customer?.gstin ?? invoice.customerGstin;
+  // The invoice's snapshot wins: the customer record may have changed since.
+  const gstin = invoice.customer_gstin ?? customer?.gstin;
   textAt(doc, `GSTIN: ${gstin || 'Unregistered'}`, left, y, { width });
   y = doc.y + 1;
   if (customer?.address) {
     textAt(doc, customer.address, left, y, { width });
     y = doc.y + 1;
   }
-  if (customer?.state) {
-    textAt(doc, `State: ${customer.state}${customer.stateCode ? ` (${customer.stateCode})` : ''}`, left, y, { width });
+  const customerState = stateCodeFromGstin(gstin);
+  if (customerState) {
+    textAt(doc, `State: ${stateLabel(customerState)}`, left, y, { width });
     y = doc.y + 1;
   }
   return y + 10;
@@ -218,12 +213,12 @@ function drawTotals(doc, invoice, y) {
   const boxWidth = 230;
   const boxX = PAGE.margin + width - boxWidth;
   const rows = [['Taxable Value (Subtotal)', invoice.subtotal]];
-  if (Number(invoice.igst) > 0 || (Number(invoice.cgst) === 0 && Number(invoice.sgst) === 0 && Number(invoice.gstTotal) > 0)) {
+  if (toPaise(invoice.igst) > 0 || (toPaise(invoice.cgst) === 0 && toPaise(invoice.sgst) === 0 && toPaise(invoice.gst_total) > 0)) {
     rows.push(['IGST', invoice.igst]);
   } else {
     rows.push(['CGST', invoice.cgst], ['SGST', invoice.sgst]);
   }
-  rows.push(['Total GST', invoice.gstTotal]);
+  rows.push(['Total GST', invoice.gst_total]);
 
   const rowH = 16;
   const boxH = rows.length * rowH + 22;
@@ -255,7 +250,7 @@ const TOTALS_RESERVE = 150;
 /**
  * Builds a GST tax invoice PDF. Returns the PDFDocument (a Readable stream, already ended);
  * pipe it to the HTTP response. Uses Helvetica, which has no rupee glyph, so amounts use "Rs.".
- * @param {object} invoice  stored invoice
+ * @param {object} invoice  stored invoice with `items` (invoice_items rows)
  * @param {object|null} customer  customer record (bill-to); falls back to invoice fields
  * @param {object} [seller]  defaults to WAREHOUSE
  */
@@ -264,7 +259,7 @@ export function buildInvoicePdf(invoice, customer = null, seller = WAREHOUSE) {
     size: 'A4',
     margin: PAGE.margin,
     bufferPages: true,
-    info: { Title: `Tax Invoice ${invoice.invoiceNumber}`, Author: seller.name, Subject: 'GST Tax Invoice' },
+    info: { Title: `Tax Invoice ${invoice.invoice_number}`, Author: seller.name, Subject: 'GST Tax Invoice' },
   });
   const isDraft = invoice.status !== INVOICE_STATUS.FINAL;
   const pageBottom = () => doc.page.height - PAGE.margin - 20; // leave room for the page footer
@@ -283,7 +278,7 @@ export function buildInvoicePdf(invoice, customer = null, seller = WAREHOUSE) {
       doc.addPage();
       if (isDraft) drawWatermark(doc);
       doc.font('Helvetica').fontSize(8).fillColor(COLOR.muted);
-      textAt(doc, `${invoice.invoiceNumber} (continued)`, PAGE.margin, PAGE.margin, { width: 300 });
+      textAt(doc, `${invoice.invoice_number} (continued)`, PAGE.margin, PAGE.margin, { width: 300 });
       doc.fillColor(COLOR.text);
       y = drawTableHeader(doc, PAGE.margin + 14);
     }
@@ -319,7 +314,7 @@ export function buildInvoicePdf(invoice, customer = null, seller = WAREHOUSE) {
   for (let i = range.start; i < range.start + range.count; i += 1) {
     doc.switchToPage(i);
     doc.font('Helvetica').fontSize(7).fillColor(COLOR.muted);
-    textAt(doc, `${invoice.invoiceNumber}  |  Page ${i - range.start + 1} of ${range.count}`, PAGE.margin, doc.page.height - PAGE.margin - 8, {
+    textAt(doc, `${invoice.invoice_number}  |  Page ${i - range.start + 1} of ${range.count}`, PAGE.margin, doc.page.height - PAGE.margin - 8, {
       width,
       align: 'right',
     });

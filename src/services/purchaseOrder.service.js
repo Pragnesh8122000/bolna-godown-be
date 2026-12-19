@@ -1,26 +1,27 @@
-import { PurchaseOrderModel } from '../models/purchaseOrder.model.js';
-import { InventoryModel, skuMatcher } from '../models/inventory.model.js';
+import { randomUUID } from 'node:crypto';
+import { PurchaseOrderModel, PurchaseOrderItemModel, withItems } from '../models/purchaseOrder.model.js';
+import { InventoryModel, skuMatcher, isLowStock } from '../models/inventory.model.js';
+import { withLocks } from '../models/JsonRepository.js';
+import { PO_STATUS } from '../config/constants.js';
 import { badRequest, conflict, notFound } from '../utils/AppError.js';
-import { nextId } from '../utils/id.js';
-import { toPositiveInt, toNonNegativeNumber } from '../utils/validate.js';
-import { nextDocumentNumber, toPaise, fromPaise } from './invoice.service.js';
+import { toPositiveInt } from '../utils/validate.js';
+import { isMoneyInput, paiseToText, toPaise } from '../utils/money.js';
+import { nextDocumentNumber } from '../utils/documentNumber.js';
 
-export const PO_STATUS = Object.freeze({ OPEN: 'OPEN' });
-
-const isLowStock = (item) => Number(item.qtyAvailable) <= Number(item.reorderLevel);
+export { PO_STATUS };
 
 /** Suggested reorder quantity: bring stock up to twice the reorder level (at least 1). */
-export const defaultReorderQty = (item) =>
-  Math.max(Number(item.reorderLevel) * 2 - Number(item.qtyAvailable), 1);
+export const defaultReorderQty = (item) => Math.max(Number(item.reorder_level) * 2 - Number(item.qty_available), 1);
 
 const byNewest = (a, b) =>
-  String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? '')) || String(b.id).localeCompare(String(a.id));
+  String(b.created_at ?? '').localeCompare(String(a.created_at ?? '')) || String(b.id).localeCompare(String(a.id));
 
-/** POs newest first, optionally filtered by status (case-insensitive). */
+/** POs (with `items`) newest first, optionally filtered by status (case-insensitive). */
 export async function listPurchaseOrders({ status } = {}) {
   const wanted = status ? String(status).trim().toUpperCase() : null;
+  const lines = await PurchaseOrderItemModel.findAll();
   const pos = await PurchaseOrderModel.find((p) => !wanted || String(p.status).toUpperCase() === wanted);
-  return pos.sort(byNewest);
+  return pos.sort(byNewest).map((p) => withItems(p, lines));
 }
 
 /** Inventory items currently at/below reorder level. */
@@ -29,22 +30,27 @@ export async function getLowStockItems() {
 }
 
 /**
- * Creates purchase order(s) for low-stock items, ONE PO PER SUPPLIER.
- * @param {{ items?: Array<{ sku: string, qty?: number, unitPrice?: number }>, supplierName?: string,
- *           supplierPhone?: string, notes?: string, allowNonLowStock?: boolean }} input
- * @param {{ userId: string }} ctx
- * @returns {Promise<object[]>} the created POs
- * Errors: 409 no low-stock items (auto mode), 404 unknown sku, 400 not low-stock / bad qty / duplicate sku.
+ * Creates ONE purchase order (purchase_orders + purchase_order_items in one withLocks transaction).
+ * @param {{ supplier_name: string, supplier_phone?: string|null, items?: Array<{ sku: string, qty?: number,
+ *           unit_price?: number|string }>, notes?: string|null, allow_non_low_stock?: boolean }} input
+ *   items omitted / empty -> every low-stock item, qty = defaultReorderQty, unit_price = inventory unit_price
+ * @param {{ user_id: string }} ctx
+ * @returns {Promise<object>} the created PO with `items`
+ * Errors: 400 missing supplier / not low-stock / bad qty or price / duplicate sku,
+ *         404 unknown sku, 409 no low-stock items (auto mode).
  */
-export async function createPurchaseOrders(input = {}, { userId } = {}) {
-  const { items, supplierName, supplierPhone, notes, allowNonLowStock = false } = input;
+export async function createPurchaseOrder(input = {}, { user_id: userId } = {}) {
+  const { supplier_name: supplierName, supplier_phone: supplierPhone, items, notes, allow_non_low_stock: allowNonLowStock = false } = input;
+  if (typeof supplierName !== 'string' || !supplierName.trim()) {
+    throw badRequest('supplier_name is required', { field: 'supplier_name' });
+  }
   const inventory = await InventoryModel.findAll();
   let lines;
 
   if (items === undefined || items === null || (Array.isArray(items) && items.length === 0)) {
     const low = inventory.filter(isLowStock);
     if (low.length === 0) throw conflict('No low-stock items to order');
-    lines = low.map((item) => ({ item, qty: defaultReorderQty(item), unitPrice: Number(item.unitPrice) }));
+    lines = low.map((item) => ({ item, qty: defaultReorderQty(item), unitPaise: toPaise(item.unit_price) }));
   } else {
     if (!Array.isArray(items)) throw badRequest('items must be an array');
     const seen = new Set();
@@ -63,64 +69,65 @@ export async function createPurchaseOrders(input = {}, { userId } = {}) {
       if (seen.has(item.sku)) throw badRequest(`Duplicate sku ${item.sku} in items`, { sku: item.sku });
       seen.add(item.sku);
       if (!isLowStock(item)) {
-        notLow.push({ sku: item.sku, itemName: item.itemName, qtyAvailable: item.qtyAvailable, reorderLevel: item.reorderLevel });
+        notLow.push({ sku: item.sku, item_name: item.item_name, qty_available: item.qty_available, reorder_level: item.reorder_level });
       }
       const qty = line.qty === undefined || line.qty === null ? defaultReorderQty(item) : toPositiveInt(line.qty, `items[${index}].qty`);
-      const unitPrice =
-        line.unitPrice === undefined || line.unitPrice === null
-          ? Number(item.unitPrice)
-          : toNonNegativeNumber(line.unitPrice, `items[${index}].unitPrice`);
-      lines.push({ item, qty, unitPrice });
+      let unitPaise;
+      if (line.unit_price === undefined || line.unit_price === null) {
+        unitPaise = toPaise(item.unit_price);
+      } else {
+        if (!isMoneyInput(line.unit_price)) {
+          throw badRequest(`items[${index}].unit_price must be an amount >= 0 with at most 2 decimals`);
+        }
+        unitPaise = toPaise(line.unit_price);
+      }
+      lines.push({ item, qty, unitPaise });
     });
     if (missing.length > 0) throw notFound(`Item(s) not found: ${missing.join(', ')}`, { missing });
     if (notLow.length > 0 && allowNonLowStock !== true) {
-      throw badRequest(`Item(s) not low on stock: ${notLow.map((i) => i.sku).join(', ')}. Pass allowNonLowStock: true to order them anyway.`, {
-        notLowStock: notLow,
-      });
+      throw badRequest(
+        `Item(s) not low on stock: ${notLow.map((i) => i.sku).join(', ')}. Pass allow_non_low_stock: true to order them anyway.`,
+        { not_low_stock: notLow },
+      );
     }
   }
 
-  // Group into one PO per supplier.
-  const groups = new Map();
-  const explicitSupplier = typeof supplierName === 'string' && supplierName.trim() !== '' ? supplierName.trim() : null;
-  for (const line of lines) {
-    const name = explicitSupplier ?? (line.item.supplierName || 'Unknown supplier');
-    if (!groups.has(name)) groups.set(name, { supplierName: name, phones: new Set(), lines: [] });
-    const group = groups.get(name);
-    if (line.item.supplierPhone && (!explicitSupplier || line.item.supplierName === explicitSupplier)) {
-      group.phones.add(line.item.supplierPhone);
-    }
-    group.lines.push(line);
-  }
-
-  const explicitPhone = typeof supplierPhone === 'string' && supplierPhone.trim() !== '' ? supplierPhone.trim() : null;
   const cleanNotes = notes === undefined || notes === null ? null : String(notes).trim() || null;
+  const poId = randomUUID();
 
-  return PurchaseOrderModel.mutate((existing) => {
+  return withLocks([PurchaseOrderModel, PurchaseOrderItemModel], async (tx) => {
+    const pos = await tx.read(PurchaseOrderModel);
+    const allLines = await tx.read(PurchaseOrderItemModel);
     const createdAt = new Date();
-    const created = [];
-    for (const group of groups.values()) {
-      let totalP = 0;
-      const poItems = group.lines.map(({ item, qty, unitPrice }) => {
-        const lineP = qty * toPaise(unitPrice);
-        totalP += lineP;
-        return { sku: item.sku, itemName: item.itemName, qty, unitPrice: fromPaise(toPaise(unitPrice)), lineTotal: fromPaise(lineP) };
-      });
-      const po = {
-        id: nextId('PO', existing),
-        poNumber: nextDocumentNumber('PO', existing, 'poNumber', createdAt),
-        supplierName: group.supplierName,
-        supplierPhone: explicitPhone ?? (group.phones.size === 1 ? [...group.phones][0] : null),
-        items: poItems,
-        total: fromPaise(totalP),
-        status: PO_STATUS.OPEN,
-        notes: cleanNotes,
-        createdBy: userId ?? null,
-        createdAt: createdAt.toISOString(),
+    let totalP = 0;
+    const poLines = lines.map(({ item, qty, unitPaise }, index) => {
+      const lineP = qty * unitPaise;
+      totalP += lineP;
+      return {
+        id: randomUUID(),
+        purchase_order_id: poId,
+        line_no: index + 1,
+        sku: item.sku,
+        item_name: item.item_name,
+        qty,
+        unit_price: paiseToText(unitPaise),
+        line_total: paiseToText(lineP),
       };
-      existing.push(po);
-      created.push(po);
-    }
-    return { items: existing, result: created };
+    });
+    const po = {
+      id: poId,
+      po_number: nextDocumentNumber('PO', pos, 'po_number', createdAt),
+      supplier_name: supplierName.trim(),
+      supplier_phone: supplierPhone ?? null,
+      total: paiseToText(totalP),
+      status: PO_STATUS.OPEN,
+      notes: cleanNotes,
+      created_by: userId ?? null,
+      created_at: createdAt.toISOString(),
+    };
+    // Child rows first (see withLocks flush order).
+    tx.write(PurchaseOrderItemModel, [...allLines, ...poLines]);
+    tx.write(PurchaseOrderModel, [...pos, po]);
+    return { ...po, items: poLines };
   });
 }

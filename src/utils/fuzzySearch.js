@@ -3,7 +3,7 @@
  *
  *   fuzzyScore('basmti rice', 'Basmati Rice 25kg') // ~0.9
  *   fuzzyScore('sku1001', 'SKU-1001')              // 1
- *   fuzzySearch(inventory, 'basmti', ['itemName', 'sku'])  // items sorted by best score
+ *   fuzzySearch(inventory, 'basmti', ['item_name', 'sku'])  // items sorted by best score
  */
 
 const normalize = (s) =>

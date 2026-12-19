@@ -6,6 +6,7 @@ import { AppError } from '../utils/AppError.js';
 import { ROLES } from '../config/constants.js';
 import { logger } from '../utils/logger.js';
 import { cleanToolBody } from '../utils/toolInput.js';
+import { toPaise } from '../utils/money.js';
 import { ItemParseError, parseItemLine, parseSpokenItems } from '../utils/spokenItems.js';
 
 /** A failure with a ready-to-speak message (never leaves this controller). */
@@ -18,9 +19,14 @@ class SpokenError extends Error {
 
 const GENERIC_APOLOGY = 'Sorry, something went wrong on our side. Please try again in a moment.';
 
-/** 1942.5 -> "1942 rupees and 50 paise". */
+/** "1942.50" (or 1942.5) -> "1942 rupees and 50 paise". */
 export function spokenAmount(amount) {
-  const totalPaise = Math.round(Math.abs(Number(amount) || 0) * 100);
+  let totalPaise = 0;
+  try {
+    totalPaise = Math.abs(toPaise(amount ?? 0));
+  } catch {
+    totalPaise = 0;
+  }
   const rupees = Math.floor(totalPaise / 100);
   const paise = totalPaise % 100;
   return paise ? `${rupees} rupees and ${paise} paise` : `${rupees} rupees`;
@@ -44,7 +50,7 @@ function messageForAppError(err, { actionWord }) {
   if (Array.isArray(short) && short.length > 0) {
     const parts = short
       .slice(0, 3)
-      .map((s) => `${s.itemName ?? s.sku} has only ${s.available} available but ${s.requested} are needed`);
+      .map((s) => `${s.item_name ?? s.sku} has only ${s.sellable} free to sell but ${s.requested} are needed`);
     return `Sorry, there is not enough stock to ${actionWord}. ${parts.join(', ')}.`;
   }
   const msg = speakable(err.message);
@@ -86,7 +92,7 @@ function ownerTool(action, { actionWord, deniedMessage, unknownCallerMessage }, 
       if (err instanceof SpokenError) {
         reply = { success: false, message: err.message, data: err.data ?? { authorized: true } };
       } else if (err instanceof AppError) {
-        meta.statusCode = err.statusCode;
+        meta.status_code = err.statusCode;
         meta.error = err.message;
         reply = {
           success: false,
@@ -101,9 +107,9 @@ function ownerTool(action, { actionWord, deniedMessage, unknownCallerMessage }, 
     }
     logToolCall({
       action,
-      callerPhone: caller.phone ?? null,
-      userId: caller.user?.id ?? null,
-      latencyMs: performance.now() - start,
+      caller_phone: caller.phone ?? null,
+      user_id: caller.user?.id ?? null,
+      latency_ms: performance.now() - start,
       success: reply.success,
       meta,
     });
@@ -209,33 +215,33 @@ export const draftInvoice = ownerTool(
       const query = raw && typeof raw === 'object' ? pick(raw, 'sku', 'item', 'item_name', 'itemName', 'name') : undefined;
       if (!query || typeof query !== 'string') throw new SpokenError('Please tell me the name of each item.');
       const item = await invoiceService.resolveItem(query);
-      lines.push({ sku: item.sku, qty: parseQty(pick(raw, 'qty', 'quantity'), item.itemName) });
+      lines.push({ sku: item.sku, qty: parseQty(pick(raw, 'qty', 'quantity'), item.item_name) });
     }
 
     const { invoice, warnings } = await invoiceService.createDraft(
-      { customerId: customer.id, items: lines },
-      { userId: caller.user.id },
+      { customer_id: customer.id, items: lines },
+      { user_id: caller.user.id },
     );
-    meta.invoiceId = invoice.id;
-    meta.invoiceNumber = invoice.invoiceNumber;
+    meta.invoice_id = invoice.id;
+    meta.invoice_number = invoice.invoice_number;
 
     const count = invoice.items.length;
-    let message = `Draft invoice ${spokenRef(invoice.invoiceNumber)} is ready for ${customer.name} with ${count} ${count === 1 ? 'item' : 'items'}, total ${spokenAmount(invoice.total)} including GST.`;
-    if (warnings.length > 0) {
-      message += ` Please note, this customer has an overdue balance of ${spokenAmount(customer.overdueBalance)}.`;
+    let message = `Draft invoice ${spokenRef(invoice.invoice_number)} is ready for ${customer.name} with ${count} ${count === 1 ? 'item' : 'items'}, total ${spokenAmount(invoice.total)} including GST.`;
+    if (toPaise(customer.overdue_balance ?? 0) > 0) {
+      message += ` Please note, this customer has an overdue balance of ${spokenAmount(customer.overdue_balance)}.`;
     }
     message += ' Shall I finalize it?';
     return {
       message,
       data: {
-        invoiceId: invoice.id,
-        invoiceNumber: invoice.invoiceNumber,
+        invoice_id: invoice.id,
+        invoice_number: invoice.invoice_number,
         status: invoice.status,
-        customerId: customer.id,
-        customerName: customer.name,
-        items: invoice.items.map((i) => ({ sku: i.sku, itemName: i.itemName, qty: i.qty, lineTotal: i.lineTotal })),
+        customer_id: customer.id,
+        customer_name: customer.name,
+        items: invoice.items.map((i) => ({ sku: i.sku, item_name: i.item_name, qty: i.qty, line_total: i.line_total })),
         subtotal: invoice.subtotal,
-        gstTotal: invoice.gstTotal,
+        gst_total: invoice.gst_total,
         total: invoice.total,
         warnings,
       },
@@ -256,28 +262,28 @@ export const finalizeInvoice = ownerTool(
     const ref = pick(body, 'invoice_id', 'invoiceId', 'invoice_number', 'invoiceNumber');
     if (ref === undefined) throw new SpokenError('Which invoice should I finalize? Please tell me the invoice number.');
     meta.ref = String(ref);
-    const { invoice, lowStockAfter } = await invoiceService.finalizeInvoice(String(ref), {
-      userId: caller.user.id,
+    const { invoice, low_stock_after: lowStockAfter } = await invoiceService.finalizeInvoice(String(ref), {
+      user_id: caller.user.id,
       source: 'voice',
     });
-    meta.invoiceId = invoice.id;
-    meta.invoiceNumber = invoice.invoiceNumber;
+    meta.invoice_id = invoice.id;
+    meta.invoice_number = invoice.invoice_number;
 
-    let message = `Invoice ${spokenRef(invoice.invoiceNumber)} for ${invoice.customerName} is finalized, total ${spokenAmount(invoice.total)}, and stock has been updated.`;
+    let message = `Invoice ${spokenRef(invoice.invoice_number)} for ${invoice.customer_name} is finalized, total ${spokenAmount(invoice.total)}, and stock has been updated.`;
     if (lowStockAfter.length > 0) {
-      const names = lowStockAfter.slice(0, 3).map((i) => i.itemName);
+      const names = lowStockAfter.slice(0, 3).map((i) => i.item_name);
       const more = lowStockAfter.length > 3 ? ` and ${lowStockAfter.length - 3} more` : '';
       message += ` Heads up, ${names.join(', ')}${more} ${lowStockAfter.length === 1 ? 'is' : 'are'} now low on stock.`;
     }
     return {
       message,
       data: {
-        invoiceId: invoice.id,
-        invoiceNumber: invoice.invoiceNumber,
+        invoice_id: invoice.id,
+        invoice_number: invoice.invoice_number,
         status: invoice.status,
         total: invoice.total,
-        finalizedAt: invoice.finalizedAt,
-        lowStockAfter,
+        finalized_at: invoice.finalized_at,
+        low_stock_after: lowStockAfter,
       },
     };
   },

@@ -1,22 +1,13 @@
 [
   {
-    "id": "PO-0001",
-    "poNumber": "PO/2026-27/0001",
-    "supplierName": "Kutch Sugar Mills",
-    "supplierPhone": "+910000000103",
-    "items": [
-      {
-        "sku": "SKU-1004",
-        "itemName": "Sugar 50kg",
-        "qty": 40,
-        "unitPrice": 2150,
-        "lineTotal": 86000
-      }
-    ],
-    "total": 86000,
+    "id": "28456b42-261b-4160-aa0a-6e80dcecefae",
+    "po_number": "PO/2026-27/0001",
+    "supplier_name": "Shivam Oils & Agro",
+    "supplier_phone": "+910000000011",
+    "total": "32250.00",
     "status": "OPEN",
-    "notes": "Urgent restock before Uttarayan demand",
-    "createdBy": "USR-0001",
-    "createdAt": "2026-12-17T09:00:00.000Z"
+    "notes": "Restock before Sankranti demand",
+    "created_by": "4e9a54d8-4325-465d-8a44-ece7be3beb0d",
+    "created_at": "2026-12-18T14:00:00.000Z"
   }
 ]

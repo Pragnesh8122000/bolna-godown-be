@@ -6,6 +6,7 @@ import { AppError } from '../utils/AppError.js';
 import { logger } from '../utils/logger.js';
 import { toolReply } from '../utils/voiceResponse.js';
 import { cleanToolBody } from '../utils/toolInput.js';
+import { spokenQty } from '../utils/units.js';
 
 /** Roles that may record stock movements by voice. */
 const VOICE_MOVEMENT_ROLES = [ROLES.FLOOR_STAFF, ROLES.OWNER];
@@ -14,16 +15,6 @@ const MAX_LISTED_MATCHES = 3;
 const GENERIC_APOLOGY = 'Sorry, something went wrong on my side. Please try again in a moment.';
 
 // ------------------------------------------------------------------ speech helpers
-
-const NON_PLURAL_UNITS = /^(kg|g|l|ltr|ml|mtr|m|pcs|nos)$/i;
-
-function unitWord(unit, qty) {
-  const word = String(unit || 'unit').trim() || 'unit';
-  if (qty === 1 || NON_PLURAL_UNITS.test(word)) return word;
-  return /(s|x|ch|sh)$/i.test(word) ? `${word}es` : `${word}s`;
-}
-
-const spokenQty = (qty, unit) => `${qty} ${unitWord(unit, Number(qty))}`;
 
 function joinSpoken(parts) {
   if (parts.length <= 1) return parts.join('');
@@ -46,21 +37,30 @@ function parseFlag(value) {
   return typeof value === 'string' && ['true', 'yes', '1'].includes(value.trim().toLowerCase());
 }
 
-/** Trimmed structured item for the voice agent. */
+/** Trimmed structured item for the voice agent (item must carry withFlags' computed fields). */
 const toolItem = (item) => ({
   sku: item.sku,
-  itemName: item.itemName,
-  qtyAvailable: item.qtyAvailable,
+  item_name: item.item_name,
+  qty_available: item.qty_available,
+  qty_reserved: item.qty_reserved,
+  qty_sellable: item.qty_sellable,
   unit: item.unit,
-  reorderLevel: item.reorderLevel,
-  rackLocation: item.rackLocation,
-  isLowStock: item.isLowStock,
-  expiryDate: item.expiryDate ?? null,
+  reorder_level: item.reorder_level,
+  rack_location: item.rack_location,
+  is_low_stock: item.is_low_stock,
+  expiry_date: item.expiry_date ?? null,
 });
 
+/** "42 bags in stock, 8 reserved, 34 free to sell" / "28 bags in stock, all free to sell". */
+function stockPhrase(item) {
+  const reserved = Number(item.qty_reserved) || 0;
+  if (reserved <= 0) return `${spokenQty(item.qty_available, item.unit)} in stock, all free to sell`;
+  return `${spokenQty(item.qty_available, item.unit)} in stock, ${reserved} reserved, ${item.qty_sellable} free to sell`;
+}
+
 function expiryNote(item) {
-  if (!item.isExpiringSoon || item.daysToExpiry === null) return '';
-  const d = item.daysToExpiry;
+  if (!item.is_expiring_soon || item.days_to_expiry === null) return '';
+  const d = item.days_to_expiry;
   if (d < 0) return ` It expired ${Math.abs(d)} ${Math.abs(d) === 1 ? 'day' : 'days'} ago.`;
   if (d === 0) return ' It expires today.';
   return ` It expires in ${d} ${d === 1 ? 'day' : 'days'}.`;
@@ -87,13 +87,11 @@ async function runTool(req, res, action, handler) {
       outcome = { success: false, message: GENERIC_APOLOGY, meta: { error: 'unexpected' } };
     }
   }
-  const latencyMs = Number(process.hrtime.bigint() - started) / 1e6;
-
   logToolCall({
     action,
-    callerPhone: req.caller?.phone ?? null,
-    userId: req.caller?.user?.id ?? null,
-    latencyMs,
+    caller_phone: req.caller?.phone ?? null,
+    user_id: req.caller?.user?.id ?? null,
+    latency_ms: Number(process.hrtime.bigint() - started) / 1e6,
     success: Boolean(outcome.success),
     meta: outcome.meta ?? null,
   });
@@ -131,7 +129,7 @@ async function checkInventory(body, caller) {
         meta: { mode: 'low_stock', count: 0 },
       };
     }
-    const listed = items.slice(0, MAX_LISTED_LOW_STOCK).map((i) => `${i.itemName} with ${spokenQty(i.qtyAvailable, i.unit)}`);
+    const listed = items.slice(0, MAX_LISTED_LOW_STOCK).map((i) => `${i.item_name} with ${spokenQty(i.qty_available, i.unit)}`);
     const more = items.length - listed.length;
     const head = items.length === 1 ? 'One item is running low' : `${items.length} items are running low`;
     const tail = more > 0 ? `, and ${more} more.` : '.';
@@ -162,8 +160,8 @@ async function checkInventory(body, caller) {
   }
   if (verdict.status === 'single') {
     const item = verdict.best;
-    let message = `${item.itemName}: ${spokenQty(item.qtyAvailable, item.unit)} available at rack ${item.rackLocation}.`;
-    if (item.isLowStock) message += ` That is at or below the reorder level of ${item.reorderLevel}, so stock is running low.`;
+    let message = `${item.item_name}: ${stockPhrase(item)}, at rack ${item.rack_location}.`;
+    if (item.is_low_stock) message += ` That is at or below the reorder level of ${item.reorder_level}, so stock is running low.`;
     message += expiryNote(item);
     return {
       success: true,
@@ -175,7 +173,7 @@ async function checkInventory(body, caller) {
 
   const shown = verdict.matches.slice(0, MAX_LISTED_MATCHES);
   const more = verdict.matches.length - shown.length;
-  const named = shown.map((i) => `${i.itemName} with ${spokenQty(i.qtyAvailable, i.unit)}`);
+  const named = shown.map((i) => `${i.item_name} with ${spokenQty(i.qty_sellable, i.unit)} free to sell`);
   return {
     success: true,
     message: `I found ${verdict.matches.length} similar items: ${joinSpoken(named)}${more > 0 ? `, and ${more} more` : ''}. Which one do you mean?`,
@@ -191,14 +189,14 @@ export function checkInventoryHandler(req, res) {
 // ------------------------------------------------------------------ log-stock-movement
 
 function movementMessage(type, item, movement, qty) {
-  const low = item.isLowStock && type !== MOVEMENT_TYPES.TRANSFER ? ` Note that ${item.itemName} is now at or below its reorder level.` : '';
+  const low = item.is_low_stock && type !== MOVEMENT_TYPES.TRANSFER ? ` Note that ${item.item_name} is now at or below its reorder level.` : '';
   if (type === MOVEMENT_TYPES.INWARD) {
-    return `Done. Added ${spokenQty(qty, item.unit)} of ${item.itemName}. Stock is now ${spokenQty(item.qtyAvailable, item.unit)}.`;
+    return `Done. Added ${spokenQty(qty, item.unit)} of ${item.item_name}. Stock is now ${spokenQty(item.qty_available, item.unit)}.`;
   }
   if (type === MOVEMENT_TYPES.DAMAGE) {
-    return `Done. Recorded ${spokenQty(qty, item.unit)} of ${item.itemName} as damaged. Stock is now ${spokenQty(item.qtyAvailable, item.unit)}.${low}`;
+    return `Done. Recorded ${spokenQty(qty, item.unit)} of ${item.item_name} as damaged. Stock is now ${spokenQty(item.qty_available, item.unit)}.${low}`;
   }
-  return `Done. Moved ${item.itemName} from rack ${movement.fromLocation} to rack ${movement.toLocation}. Stock stays at ${spokenQty(item.qtyAvailable, item.unit)}.`;
+  return `Done. Moved ${item.item_name} from rack ${movement.from_location} to rack ${movement.to_location}. Stock stays at ${spokenQty(item.qty_available, item.unit)}.`;
 }
 
 async function logStockMovement(body, caller) {
@@ -254,7 +252,7 @@ async function logStockMovement(body, caller) {
     return { success: false, message: `Sorry, I could not find any item matching ${lookup}.`, meta: { reason: 'item_not_found', type } };
   }
   if (resolved.status === 'multiple') {
-    const shown = resolved.matches.slice(0, MAX_LISTED_MATCHES).map((i) => i.itemName);
+    const shown = resolved.matches.slice(0, MAX_LISTED_MATCHES).map((i) => i.item_name);
     const more = resolved.matches.length - shown.length;
     return {
       success: false,
@@ -271,18 +269,18 @@ async function logStockMovement(body, caller) {
       type,
       sku: target.sku,
       qty: typeof qtyRaw === 'number' ? qtyRaw : text(qtyRaw),
-      toLocation: pick(body, 'to_location', 'toLocation', 'location', 'rack'),
+      to_location: pick(body, 'to_location', 'toLocation', 'location', 'rack'),
       reason: pick(body, 'reason'),
       reference: pick(body, 'reference'),
     },
-    { actorId: caller.user.id, source: 'voice' },
+    { actor_id: caller.user.id, source: 'voice' },
   );
 
   return {
     success: true,
     message: movementMessage(type, item, movement, movement.qty),
     data: { movement, item: toolItem(item) },
-    meta: { type, sku: item.sku, qty: movement.qty, movementId: movement.id },
+    meta: { type, sku: item.sku, qty: movement.qty, movement_id: movement.id },
   };
 }
 

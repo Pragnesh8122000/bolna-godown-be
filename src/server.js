@@ -1,10 +1,10 @@
 import { app } from './app.js';
 import { env } from './config/env.js';
 import { logger } from './utils/logger.js';
-import { seedDemoPasswords } from './services/auth.service.js';
+import { seedDemoPins } from './services/auth.service.js';
 
 async function start() {
-  await seedDemoPasswords();
+  await seedDemoPins();
 
   const server = app.listen(env.PORT, () => {
     logger.info(`BolStock API listening on http://localhost:${env.PORT} (${env.NODE_ENV})`);

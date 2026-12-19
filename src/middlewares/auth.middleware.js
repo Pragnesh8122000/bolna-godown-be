@@ -4,7 +4,7 @@ import { unauthorized } from '../utils/AppError.js';
 
 /**
  * Requires `Authorization: Bearer <jwt>`.
- * Sets `req.user = { id, role, permissions: string[], warehouseName }` (from the token payload).
+ * Sets `req.user = { id, role, permissions: string[], warehouse_name }` (from the token payload).
  */
 export function authenticate(req, _res, next) {
   const header = req.get('authorization') || '';
@@ -18,7 +18,7 @@ export function authenticate(req, _res, next) {
       id: payload.id,
       role: payload.role,
       permissions: Array.isArray(payload.permissions) ? payload.permissions : [],
-      warehouseName: payload.warehouseName,
+      warehouse_name: payload.warehouse_name ?? null,
     };
     return next();
   } catch (err) {

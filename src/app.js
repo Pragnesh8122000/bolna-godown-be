@@ -22,7 +22,7 @@ app.use(express.json({ limit: '1mb' }));
 app.use(requestMetrics);
 
 app.get('/health', (_req, res) => {
-  res.json({ success: true, data: { status: 'ok', uptimeSec: Math.round(process.uptime()), timestamp: new Date().toISOString() } });
+  res.json({ success: true, data: { status: 'ok', uptime_sec: Math.round(process.uptime()), timestamp: new Date().toISOString() } });
 });
 
 app.use('/api', apiRoutes);

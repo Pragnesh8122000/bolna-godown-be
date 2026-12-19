@@ -1,50 +1,32 @@
 [
   {
-    "id": "CUST-0001",
-    "name": "Mahalaxmi Kirana Stores",
-    "gstin": "24ABCPM1234F1Z5",
-    "phone": "+910000000201",
-    "email": "mahalaxmi.kirana@example.in",
-    "address": "14, Bapunagar Main Road, Ahmedabad, Gujarat 380024",
-    "state": "Gujarat",
-    "stateCode": "24",
-    "overdueBalance": 42500,
-    "creditLimit": 100000
+    "id": "43e5c806-495a-4a1b-b3a3-5b44ec559dae",
+    "name": "Sharma Traders",
+    "phone": "+919988776655",
+    "email": "billing@sharmatraders.in",
+    "gstin": "27AABCS1429B1Z5",
+    "address": "14 Market Yard, Pune, MH",
+    "overdue_balance": "12500.00",
+    "created_at": "2026-12-19T07:14:50.216Z"
   },
   {
-    "id": "CUST-0002",
+    "id": "54854875-4f38-43a7-89fd-4c4ba63a956e",
+    "name": "Mehta Supermart",
+    "phone": "+919811223344",
+    "email": "accounts@mehtamart.in",
+    "gstin": "27AABCM9981K1Z2",
+    "address": "88 MG Road, Nashik, MH",
+    "overdue_balance": "0.00",
+    "created_at": "2026-12-19T07:14:50.216Z"
+  },
+  {
+    "id": "b00f14fb-8011-4551-a941-d3af23b6b307",
     "name": "Patel Super Mart",
-    "gstin": "24AAGFP5678K1Z2",
-    "phone": "+910000000202",
-    "email": "accounts@patelsupermart.example.in",
-    "address": "Shop 3, Vastral Cross Roads, Ahmedabad, Gujarat 382418",
-    "state": "Gujarat",
-    "stateCode": "24",
-    "overdueBalance": 0,
-    "creditLimit": 250000
-  },
-  {
-    "id": "CUST-0003",
-    "name": "Shubh Labh Traders",
-    "gstin": "24AHXPS9012L1Z8",
-    "phone": "+910000000203",
-    "email": "shubhlabh.traders@example.in",
-    "address": "Station Road, Gandhinagar, Gujarat 382010",
-    "state": "Gujarat",
-    "stateCode": "24",
-    "overdueBalance": 0,
-    "creditLimit": 150000
-  },
-  {
-    "id": "CUST-0004",
-    "name": "Mumbai Fresh Wholesale",
-    "gstin": "27AAMCM3456P1Z9",
     "phone": "+910000000204",
-    "email": "purchase@mumbaifresh.example.in",
-    "address": "Unit 7, APMC Market Phase II, Vashi, Navi Mumbai, Maharashtra 400703",
-    "state": "Maharashtra",
-    "stateCode": "27",
-    "overdueBalance": 0,
-    "creditLimit": 300000
+    "email": "accounts@patelsupermart.example.in",
+    "gstin": "24AAGFP5678K1Z2",
+    "address": "Shop 3, Vastral Cross Roads, Ahmedabad, GJ 382418",
+    "overdue_balance": "0.00",
+    "created_at": "2026-12-19T07:14:50.216Z"
   }
 ]

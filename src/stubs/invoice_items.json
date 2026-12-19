@@ -1,0 +1,58 @@
+[
+  {
+    "id": "004276c0-1828-425d-9aa8-48dad3fbdd1b",
+    "invoice_id": "9d3d46d4-74aa-4607-83a0-2ad3d1b1eb16",
+    "line_no": 1,
+    "sku": "SKU-101",
+    "item_name": "Basmati Rice 25kg",
+    "hsn_code": "1006",
+    "qty": 5,
+    "unit_price": "1200.00",
+    "gst_percent": "5.00",
+    "line_subtotal": "6000.00",
+    "line_gst": "300.00",
+    "line_total": "6300.00"
+  },
+  {
+    "id": "9d8df236-b07c-46b3-b562-7e3044c68ba9",
+    "invoice_id": "9d3d46d4-74aa-4607-83a0-2ad3d1b1eb16",
+    "line_no": 2,
+    "sku": "SKU-104",
+    "item_name": "Corrugated Packing Boxes Large",
+    "hsn_code": "4819",
+    "qty": 20,
+    "unit_price": "45.00",
+    "gst_percent": "18.00",
+    "line_subtotal": "900.00",
+    "line_gst": "162.00",
+    "line_total": "1062.00"
+  },
+  {
+    "id": "55ae864c-6027-48d7-a74a-1d2c7ad09a49",
+    "invoice_id": "ef00b652-e02b-416e-9ed0-5be1db24c123",
+    "line_no": 1,
+    "sku": "SKU-103",
+    "item_name": "Toor Dal 50kg",
+    "hsn_code": "0713",
+    "qty": 2,
+    "unit_price": "5400.00",
+    "gst_percent": "5.00",
+    "line_subtotal": "10800.00",
+    "line_gst": "540.00",
+    "line_total": "11340.00"
+  },
+  {
+    "id": "87479526-ce34-4b41-8a8a-9d0f006ef3a6",
+    "invoice_id": "ef00b652-e02b-416e-9ed0-5be1db24c123",
+    "line_no": 2,
+    "sku": "SKU-109",
+    "item_name": "Parle-G Biscuits Carton (48 packs)",
+    "hsn_code": "1905",
+    "qty": 3,
+    "unit_price": "480.00",
+    "gst_percent": "18.00",
+    "line_subtotal": "1440.00",
+    "line_gst": "259.20",
+    "line_total": "1699.20"
+  }
+]

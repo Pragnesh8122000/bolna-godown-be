@@ -6,3 +6,12 @@ node_modules/
 !.env.example
 .DS_Store
 logs/
+
+# Filled-in local copies (contain secrets)
+*.local.md
+
+# Backups of the Bolna agent taken by npm run bolna:sync (may contain tokens)
+.bolna-backups/
+
+# Third-party skill with ~120 MB of assets; reinstall it from skills-lock.json
+.claude/skills/design-taste-frontend/

@@ -1,0 +1,12 @@
+[
+  {
+    "id": "a7f90cd2-17c1-42ee-9c38-71507f3d03bc",
+    "purchase_order_id": "28456b42-261b-4160-aa0a-6e80dcecefae",
+    "line_no": 1,
+    "sku": "SKU-102",
+    "item_name": "Refined Sunflower Oil 15L Tin",
+    "qty": 15,
+    "unit_price": "2150.00",
+    "line_total": "32250.00"
+  }
+]

@@ -27,7 +27,7 @@ export async function list(req, res) {
 }
 
 /**
- * POST /api/stock/movement { type, sku, qty?, toLocation?, reason?, reference? }
+ * POST /api/stock/movement { type, sku, qty?, to_location?, reason?, reference? }
  * Order: validate type (400) -> permission for that type (403) -> body/business validation.
  */
 export async function create(req, res) {
@@ -39,8 +39,8 @@ export async function create(req, res) {
   if (!req.user.permissions?.includes(required)) throw forbidden('Forbidden', { required });
 
   const result = await stockService.recordMovement(
-    { type, sku: body.sku, qty: body.qty, toLocation: body.toLocation, reason: body.reason, reference: body.reference },
-    { actorId: req.user.id, source: 'api' },
+    { type, sku: body.sku, qty: body.qty, to_location: body.to_location, reason: body.reason, reference: body.reference },
+    { actor_id: req.user.id, source: 'api' },
   );
   res.status(201).json({ success: true, data: result });
 }

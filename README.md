@@ -96,11 +96,11 @@ into real hashes in development; never use them in production.
 
 | Name | Role | Phone | Demo PIN |
 | --- | --- | --- | --- |
-| Rajesh Sharma | owner (all permissions) | `+919876543210` | `1234` |
-| Vikram Singh | floor_staff | `+919123456780` | `5678` |
+| Rajesh Sharma | owner (all permissions) | `+91 XXXXX XXXXX` (see `src/stubs/staff_users.json`) | `1234` |
+| Vikram Singh | floor_staff | `+91 XXXXX XXXXX` (see `src/stubs/staff_users.json`) | `5678` |
 | Priya Shah | accountant | `+910000000003` | `4321` |
 
-`+919876543210`, `+919123456780` and the two Maharashtra customers come from the real database export.
+The owner and floor_staff numbers and the two Maharashtra customers come from the real database export, so they are not shown here.
 The rows added for testing (accountant, the Gujarat customer, the supplier on the seed PO) use
 obviously fake placeholders (`+9100000000NN` / `+9100000002NN`, which can never be a real Indian
 mobile). Replace them with real, verified numbers before using any voice features.
@@ -138,7 +138,7 @@ strings with two decimals (`"1200.00"`, `"5.00"`); inputs may also be numbers. I
 
 | Method | Path | Auth | |
 | --- | --- | --- | --- |
-| GET | `/api/bolna/caller-lookup?contact_number=&agent_id=&execution_id=` | shared secret | Inbound caller identification (must answer in < 3 s). Flat string map, each key becomes a prompt variable: `authorized`, `caller_name`, `caller_role`, `warehouse_name`, `permissions` (from the role), `contact_number` (E.164 from `staff_users.phone`, e.g. `+919876543210`; the incoming number for unknown callers). A raw `+` that decoded to a space is fine. Always 200 |
+| GET | `/api/bolna/caller-lookup?contact_number=&agent_id=&execution_id=` | shared secret | Inbound caller identification (must answer in < 3 s). Flat string map, each key becomes a prompt variable: `authorized`, `caller_name`, `caller_role`, `warehouse_name`, `permissions` (from the role), `contact_number` (E.164 from `staff_users.phone`, e.g. `+91XXXXXXXXXX`; the incoming number for unknown callers). A raw `+` that decoded to a space is fine. Always 200 |
 | POST | `/api/bolna/web-call-session` | JWT | **Thin proxy** of Bolna `POST /web-call/session` for the `@bolna/web-call` browser SDK. Returns Bolna's JSON body and HTTP status **unchanged and unwrapped** (session JSON on 2xx; a Bolna 429 / 400 etc. reach the SDK as-is). Any client-sent body is ignored: `user_data` (`authorized`, `user_id`, `caller_name`, `caller_role`, `warehouse_name`, `permissions`, `contact_number` in E.164, the same names caller lookup returns) comes only from the server-side profile. Our own failures keep `{ success:false, error }`: 401 no JWT, 503 Bolna not configured, 504 timeout, 502 network error, Bolna 5xx or Bolna 401/403 (our API key rejected) |
 | POST | `/api/bolna/outbound-alert` | JWT + `call:outbound` | `{ recipient_phone_number, alert_type (low_stock / supplier_delivery_check / custom), message?, sku?, context? }` → 202. Triggers a Bolna outbound call; `user_data` (snake_case) includes `contact_number` (E.164) |
 | POST | `/api/bolna/post-call-webhook` | shared secret | Bolna execution webhook, sent on **every** status change of a call. See below |

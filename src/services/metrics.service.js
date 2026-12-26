@@ -48,11 +48,21 @@ const capEntries = (items) => (items.length > METRICS_MAX_ENTRIES ? items.slice(
 const FLUSH_MS = 1000;
 let pending = [];
 let flushTimer = null;
+let saving = Promise.resolve();
 
-/** Saves the waiting entries now. When the save fails they wait for the next one. Used at shutdown too. */
-export async function flushMetrics() {
+/**
+ * Saves the waiting entries now. Saves run one after another, so the promise also covers a save that was
+ * already running: shutdown can await it and exit without cutting one short.
+ */
+export function flushMetrics() {
   clearTimeout(flushTimer);
   flushTimer = null;
+  saving = saving.then(savePending);
+  return saving;
+}
+
+/** When the save fails the entries wait for the next one. */
+async function savePending() {
   if (pending.length === 0) return;
   const batch = pending;
   pending = [];
@@ -77,7 +87,9 @@ export async function logMetric(entry = {}) {
 
     logger.info('metric', { metric: record });
 
-    pending.push(record);
+    // A copy, so later changes to the caller's objects do not change the row, and a value that
+    // cannot be copied fails here instead of blocking every later save.
+    pending.push(structuredClone(record));
     flushTimer ??= setTimeout(flushMetrics, FLUSH_MS).unref();
     return record;
   } catch (err) {

@@ -5,8 +5,8 @@ import { LOGIN_LIMITS } from '../config/constants.js';
  * Fixed window per key: the window starts at the first failure and lasts WINDOW_MS.
  *   - max MAX_FAILED_PER_PHONE failures per phone (normalised last 10 digits)
  *   - max MAX_FAILED_PER_IP failures per client IP
- * A blocked key gets 429 with Retry-After until its window ends. A successful login clears the
- * phone's counter (not the IP's).
+ * A blocked key gets 429 with Retry-After until its window ends. Each attempt is recorded as it
+ * starts; a successful login clears the phone's counter and gives the IP that one attempt back.
  */
 const phoneFailures = new Map();
 const ipFailures = new Map();
@@ -44,8 +44,12 @@ export function recordFailure({ phone, ip }, now = Date.now()) {
   if (ip) bump(ipFailures, ip, now);
 }
 
-export function recordSuccess({ phone }) {
+export function recordSuccess({ phone, ip }) {
   if (phone) phoneFailures.delete(phone);
+  const entry = ip ? ipFailures.get(ip) : null;
+  if (!entry) return;
+  entry.count -= 1;
+  if (entry.count <= 0) ipFailures.delete(ip);
 }
 
 /** Test helper: forget everything. */

@@ -42,10 +42,44 @@ function buildRecord(entry = {}) {
 const capEntries = (items) => (items.length > METRICS_MAX_ENTRIES ? items.slice(-METRICS_MAX_ENTRIES) : items);
 
 /**
- * Append a metrics entry (fills id + created_at), trimmed to the newest METRICS_MAX_ENTRIES, and
- * emit it as a structured log line. NEVER throws/rejects: failures are logged and swallowed,
+ * Entries waiting for the next save. Every save rewrites the whole file (about 2 MB when full), so
+ * one save per second carries everything logged in that second, however many requests came in.
+ */
+const FLUSH_MS = 1000;
+let pending = [];
+let flushTimer = null;
+let saving = Promise.resolve();
+
+/**
+ * Saves the waiting entries now. Saves run one after another, so the promise also covers a save that was
+ * already running: shutdown can await it and exit without cutting one short.
+ */
+export function flushMetrics() {
+  clearTimeout(flushTimer);
+  flushTimer = null;
+  saving = saving.then(savePending);
+  return saving;
+}
+
+/** When the save fails the entries wait for the next one. */
+async function savePending() {
+  if (pending.length === 0) return;
+  const batch = pending;
+  pending = [];
+  try {
+    await MetricsLogModel.mutate((items) => capEntries([...items, ...batch]));
+  } catch (err) {
+    pending = capEntries([...batch, ...pending]);
+    logger.error('Failed to record metric', { error: err.message });
+  }
+}
+
+/**
+ * Queue a metrics entry (fills id + created_at) and emit it as a structured log line. It reaches the
+ * file, trimmed to the newest METRICS_MAX_ENTRIES, within about a second (see flushMetrics).
+ * NEVER throws/rejects: failures are logged and swallowed,
  * so it is safe to call fire-and-forget (`logMetric(...)` without await) from the request path.
- * Resolves to the stored entry, or null on failure.
+ * Resolves to the queued entry, or null on failure.
  */
 export async function logMetric(entry = {}) {
   try {
@@ -53,7 +87,10 @@ export async function logMetric(entry = {}) {
 
     logger.info('metric', { metric: record });
 
-    await MetricsLogModel.mutate((items) => capEntries([...items, record]));
+    // A copy, so later changes to the caller's objects do not change the row, and a value that
+    // cannot be copied fails here instead of blocking every later save.
+    pending.push(structuredClone(record));
+    flushTimer ??= setTimeout(flushMetrics, FLUSH_MS).unref();
     return record;
   } catch (err) {
     try {

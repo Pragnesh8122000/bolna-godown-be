@@ -40,6 +40,9 @@ export async function login(phone, pin, { ip = null } = {}) {
   const keys = { phone: phoneKey, ip };
   const wait = blockedFor(keys);
   if (wait > 0) throw tooManyRequests('Too many failed login attempts. Please try again later.', wait);
+  // Count the attempt before the first `await`, so requests arriving together cannot all pass the
+  // check above. A successful login takes it back.
+  recordFailure(keys);
 
   const pinText = typeof pin === 'string' ? pin.trim() : '';
   const user = phoneKey && phoneKey.length === 10 ? await findByPhone(phoneKey) : null;
@@ -47,7 +50,6 @@ export async function login(phone, pin, { ip = null } = {}) {
   const ok = await bcrypt.compare(PIN_PATTERN.test(pinText) ? pinText : 'x', usableHash ?? DUMMY_HASH);
 
   if (!user || !usableHash || !PIN_PATTERN.test(pinText) || !ok) {
-    recordFailure(keys);
     throw unauthorized(INVALID_CREDENTIALS);
   }
   recordSuccess(keys);

@@ -10,6 +10,8 @@ import { spokenQty } from '../utils/units.js';
 
 /** Roles that may record stock movements by voice. */
 const VOICE_MOVEMENT_ROLES = [ROLES.FLOOR_STAFF, ROLES.OWNER];
+// Also the limit for `data.items`: the reply goes to the voice agent, so it holds the items it names
+// and the full `count`, not hundreds of rows nobody will hear.
 const MAX_LISTED_LOW_STOCK = 5;
 const MAX_LISTED_MATCHES = 3;
 const GENERIC_APOLOGY = 'Sorry, something went wrong on my side. Please try again in a moment.';
@@ -136,7 +138,7 @@ async function checkInventory(body, caller) {
     return {
       success: true,
       message: `${head}: ${listed.join(', ')}${tail}`,
-      data: { items: items.map(toolItem), count: items.length },
+      data: { items: items.slice(0, MAX_LISTED_LOW_STOCK).map(toolItem), count: items.length },
       meta: { mode: 'low_stock', count: items.length },
     };
   }
@@ -177,7 +179,7 @@ async function checkInventory(body, caller) {
   return {
     success: true,
     message: `I found ${verdict.matches.length} similar items: ${joinSpoken(named)}${more > 0 ? `, and ${more} more` : ''}. Which one do you mean?`,
-    data: { items: verdict.matches.map(toolItem), count: verdict.matches.length },
+    data: { items: shown.map(toolItem), count: verdict.matches.length },
     meta: { mode: 'search', matches: verdict.matches.length },
   };
 }
@@ -257,7 +259,7 @@ async function logStockMovement(body, caller) {
     return {
       success: false,
       message: `I found several items: ${joinSpoken(shown)}${more > 0 ? `, and ${more} more` : ''}. Which one do you mean?`,
-      data: { items: resolved.matches.map(toolItem), count: resolved.matches.length },
+      data: { items: resolved.matches.slice(0, MAX_LISTED_MATCHES).map(toolItem), count: resolved.matches.length },
       meta: { reason: 'ambiguous_item', type, matches: resolved.matches.length },
     };
   }

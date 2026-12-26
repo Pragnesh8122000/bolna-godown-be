@@ -2,6 +2,7 @@ import { app } from './app.js';
 import { env } from './config/env.js';
 import { logger } from './utils/logger.js';
 import { seedDemoPins } from './services/auth.service.js';
+import { flushMetrics } from './services/metrics.service.js';
 
 async function start() {
   await seedDemoPins();
@@ -15,8 +16,9 @@ async function start() {
     if (shuttingDown) return;
     shuttingDown = true;
     logger.info(`${signal} received, shutting down`);
-    server.close((err) => {
+    server.close(async (err) => {
       if (err) logger.error('Error during shutdown', { error: err.message });
+      await flushMetrics();
       process.exit(err ? 1 : 0);
     });
     server.closeIdleConnections?.();

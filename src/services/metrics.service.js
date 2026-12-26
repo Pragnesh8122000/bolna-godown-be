@@ -42,10 +42,34 @@ function buildRecord(entry = {}) {
 const capEntries = (items) => (items.length > METRICS_MAX_ENTRIES ? items.slice(-METRICS_MAX_ENTRIES) : items);
 
 /**
- * Append a metrics entry (fills id + created_at), trimmed to the newest METRICS_MAX_ENTRIES, and
- * emit it as a structured log line. NEVER throws/rejects: failures are logged and swallowed,
+ * Entries waiting for the next save. Every save rewrites the whole file (about 2 MB when full), so
+ * one save per second carries everything logged in that second, however many requests came in.
+ */
+const FLUSH_MS = 1000;
+let pending = [];
+let flushTimer = null;
+
+/** Saves the waiting entries now. When the save fails they wait for the next one. Used at shutdown too. */
+export async function flushMetrics() {
+  clearTimeout(flushTimer);
+  flushTimer = null;
+  if (pending.length === 0) return;
+  const batch = pending;
+  pending = [];
+  try {
+    await MetricsLogModel.mutate((items) => capEntries([...items, ...batch]));
+  } catch (err) {
+    pending = capEntries([...batch, ...pending]);
+    logger.error('Failed to record metric', { error: err.message });
+  }
+}
+
+/**
+ * Queue a metrics entry (fills id + created_at) and emit it as a structured log line. It reaches the
+ * file, trimmed to the newest METRICS_MAX_ENTRIES, within about a second (see flushMetrics).
+ * NEVER throws/rejects: failures are logged and swallowed,
  * so it is safe to call fire-and-forget (`logMetric(...)` without await) from the request path.
- * Resolves to the stored entry, or null on failure.
+ * Resolves to the queued entry, or null on failure.
  */
 export async function logMetric(entry = {}) {
   try {
@@ -53,7 +77,8 @@ export async function logMetric(entry = {}) {
 
     logger.info('metric', { metric: record });
 
-    await MetricsLogModel.mutate((items) => capEntries([...items, record]));
+    pending.push(record);
+    flushTimer ??= setTimeout(flushMetrics, FLUSH_MS).unref();
     return record;
   } catch (err) {
     try {
